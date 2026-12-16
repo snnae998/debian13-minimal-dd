@@ -11,19 +11,33 @@
 #   不知道盘名时直接运行 bash dd-install.sh --oneclick，脚本会列出本机磁盘让你选。
 #   跳过确认：bash dd-install.sh --oneclick /dev/sda --yes
 #   内存阶段静态网络（DHCP 失败时备用）：--static-ip 1.2.3.4/24 --static-gw 1.2.3.4 --static-dns "8.8.8.8,1.1.1.1"
+# SSH 钥匙注入 + 主机钥匙保留（P0，2026-12-16）：
+#   --ssh-key "ssh-ed25519 AAAA..."   把公钥注入新系统 root authorized_keys，
+#                                     并锁 root 密码登录（消默认密码依赖）
+#   --ssh-key-file /path/id.pub       同上，从文件读公钥（可多行）
+#   不给 --ssh-key 时：一键模式自动带入当前 /root/.ssh/authorized_keys（若有）；
+#                     救援模式不自动带入（救援环境的钥匙不是你的）。
+#   --keep-hostkeys（默认开）          保留原系统 SSH 主机钥匙，装完指纹不变；
+#                                     一键模式取当前 /etc/ssh，救援模式 DD 前扫描
+#                                     目标盘旧系统分区（只读挂载，找不到就跳过）。
+#   --no-keep-hostkeys                不保留；新系统首次启动自动生成新主机钥匙
+#                                     （镜像自带的是全网共用钥匙，一律清除重生成）。
+#   --ssh-port 52222                  内存救援 sshd 与新系统 sshd 端口
+#                                     （默认：一键模式沿用当前 sshd 端口，否则 22）。
+#   一键模式内存系统带 sshd（钥匙登录、密码关）：写盘失败可 SSH 进去看日志。
 # 一键模式前提：内核支持 kexec 且已装 kexec-tools；未给 --static-* 时自动从当前系统检测 IP/网关/DNS，DD 后该静态会写进新系统（DHCP 不通的商家也能直接 SSH，无需再 VNC 一次）。
 # kexec 触发后旧系统即消失，失败时需面板/VNC/救援恢复；先在测试机上试。
 # 注意：会清空目标盘全部数据；--force 在 v2 已无作用（UEFI 已支持），保留仅为兼容旧命令。
 set -euo pipefail
 
 PARTS_URL="https://github.com/snnae998/debian13-minimal-dd/releases/download/v2.0"
-IMAGE_SHA256="b0710e997638268b2c8fccb03f2f86475cf04936e4564cff6ef5657cb2535493"
+IMAGE_SHA256="59a35aa7026c42cfb0717954824464319d930e5c9c24115995650aa36c88803b"
 IMAGE_SIZE_MIN=1073741824  # 1 GiB
 # v2 分卷 SHA（逗号分隔，供一键模式内存阶段逐卷校验）
-PART_SHAS="b293011b6cbfba60746887a080755cc1e426962e7e4f2a63af6dafe03a0f6cc0,577d8e1a43a4d044c8f2c7698f0c3b7c5fa60a23a0e523f37440ebaa1d8f280d,64b6f43335455b664ff431e82e19ef51d18c4280e73ccb1bfae27528e6c94dcd,9764fa83042d3aba6ca40d149a02103c8d080f827567527c46b58151e17ea980,8b1442a511c5ac601dab27ebdd147cf55518d33c2e0ff7c16ae51aaf474dbb4a"
+PART_SHAS="6168f46df6cde202ea87a810c49bd5c1cd402a84523454a5501a6eb9c89c08ed,f97bcd290142d8d1ce9f6f980702a9b6c7f3aff65a995114db687766d27fb6dc,6eedbcb98e6f5c9f445d0a9683a7366fd79b73693352764bebd71bbe06c61c62,5cf9fb355917b53b4df26863f58a64800c871e5f08aa0dba9364e2fce0295cbe,b30938bb6cea24038a6c89743644b598a7c38c49ac9206bcbd0dd7b8c8ff59ee"
 # 一键模式内存系统（initramfs）地址与 SHA
 INITRAMFS_URL_DEFAULT="https://raw.githubusercontent.com/snnae998/debian13-minimal-dd/main/initramfs-dd-v2.cpio.gz"
-INITRAMFS_SHA256="53449c9f0bb29141c5865f91b0daad75dd56af8bf368be6cb7c129789e7cf69d"
+INITRAMFS_SHA256="63428fbeb8dcc3935cf7b352bfa96a79635eac8fe2d668fd2d20d68b289971b6"
 
 # v2 固定布局（1 GiB 镜像内，单位：512 字节扇区）
 ESP_START=1900544
@@ -38,6 +52,145 @@ show_disks() {
     echo "常见盘名：KVM virtio 是 vda，SATA/SCSI 是 sda，NVMe 是 nvme0n1；"
     echo "不要选带数字的分区，如 sda1、vda1、nvme0n1p1。"
 }
+
+# ---- SSH 钥匙注入 + 主机钥匙保留（P0）----
+# 全局：SSH_KEY_CONTENT（公钥文本，可多行）、SSH_PORT（空=自动）、
+# KEEP_HOSTKEYS（1 保留 / 0 不保留）、HOSTKEY_DIR（捕获到的主机钥匙目录，空=无）
+SSH_KEY_CONTENT=""
+SSH_PORT=""
+KEEP_HOSTKEYS=1
+HOSTKEY_DIR=""
+
+# 校验公钥文本：每行非空行须以已知钥匙类型开头。只做格式拦截，防把私钥/
+# 密码误贴进来；真伪由 sshd 自己验。
+validate_ssh_keys() {
+    local line ok=0
+    while IFS= read -r line; do
+        case "$line" in
+            ""|"#"*) continue ;;
+            ssh-ed25519\ *|ssh-rsa\ *|ecdsa-sha2-*\ *|sk-ssh-ed25519@openssh.com\ *|sk-ecdsa-sha2-nistp256@openssh.com\ *)
+                ok=1 ;;
+            *)
+                echo "错误：--ssh-key 内容不像 SSH 公钥（应以 ssh-ed25519/ssh-rsa/ecdsa- 开头）：${line%% *}..." >&2
+                return 1 ;;
+        esac
+    done <<EOF
+$1
+EOF
+    [ "$ok" -eq 1 ] || { echo "错误：--ssh-key 为空。" >&2; return 1; }
+}
+
+# 一键模式：解析要注入的公钥与主机钥匙、SSH 端口（kexec 前，旧系统未动）。
+# 公钥优先级：--ssh-key/--ssh-key-file > 当前 /root/.ssh/authorized_keys。
+resolve_ssh_material_oneclick() {
+    if [ -z "$SSH_KEY_CONTENT" ] && [ -s /root/.ssh/authorized_keys ]; then
+        SSH_KEY_CONTENT="$(cat /root/.ssh/authorized_keys)"
+        echo "SSH 公钥：未手动给，自动带入当前 /root/.ssh/authorized_keys（$(printf '%s\n' "$SSH_KEY_CONTENT" | grep -c . ) 行）。"
+    fi
+    if [ -n "$SSH_KEY_CONTENT" ]; then
+        validate_ssh_keys "$SSH_KEY_CONTENT" || exit 1
+        echo "SSH 公钥：将注入新系统 root authorized_keys，并锁 root 密码登录。"
+    else
+        echo "SSH 公钥：无（新系统仍用镜像默认 root 密码，首次登录后立即改）。"
+        echo "  建议下次带 --ssh-key \"ssh-ed25519 AAAA...\" 注入钥匙、关密码登录。"
+    fi
+    if [ "$KEEP_HOSTKEYS" -eq 1 ]; then
+        if ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
+            HOSTKEY_DIR="$(mktemp -d /tmp/dd-hostkeys.XXXXXX)"
+            cp /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub "$HOSTKEY_DIR/" 2>/dev/null || true
+            chmod 600 "$HOSTKEY_DIR"/ssh_host_*_key 2>/dev/null || true
+            echo "SSH 主机钥匙：将保留当前系统主机钥匙（装完指纹不变）。"
+        else
+            echo "SSH 主机钥匙：当前系统没有 /etc/ssh/ssh_host_*_key，新系统首次启动自动生成。"
+        fi
+    else
+        echo "SSH 主机钥匙：按 --no-keep-hostkeys 不保留，新系统首次启动自动生成。"
+    fi
+    if [ -z "$SSH_PORT" ]; then
+        SSH_PORT="$(awk '/^[[:space:]]*Port[[:space:]]+/ {print $2; exit}' /etc/ssh/sshd_config 2>/dev/null || true)"
+        case "$SSH_PORT" in ''|*[!0-9]*) SSH_PORT=22 ;; esac
+    fi
+    echo "SSH 端口：$SSH_PORT（内存救援 sshd 与新系统 sshd 同端口）。"
+}
+
+# 救援模式：DD 前只读扫描目标盘旧分区，找旧系统主机钥匙（best-effort）。
+# 只挂载只读、找到即拷走并卸载；任何失败都跳过，绝不阻塞装机。
+scan_old_hostkeys() {
+    [ "$KEEP_HOSTKEYS" -eq 1 ] || { echo "SSH 主机钥匙：按 --no-keep-hostkeys 不保留。"; return 0; }
+    local part mp
+    mp="$(mktemp -d /tmp/dd-oldroot.XXXXXX)"
+    for part in $(lsblk -ln -o NAME,TYPE "$DISK" 2>/dev/null | awk '$2=="part" {print "/dev/"$1}'); do
+        if mount -o ro "$part" "$mp" 2>/dev/null; then
+            if ls "$mp"/etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
+                HOSTKEY_DIR="$(mktemp -d /tmp/dd-hostkeys.XXXXXX)"
+                cp "$mp"/etc/ssh/ssh_host_*_key "$mp"/etc/ssh/ssh_host_*_key.pub "$HOSTKEY_DIR/" 2>/dev/null || true
+                chmod 600 "$HOSTKEY_DIR"/ssh_host_*_key 2>/dev/null || true
+                umount "$mp" 2>/dev/null || true
+                rmdir "$mp" 2>/dev/null || true
+                echo "SSH 主机钥匙：已从旧系统 $part 捕获，装完指纹不变。"
+                return 0
+            fi
+            umount "$mp" 2>/dev/null || true
+        fi
+    done
+    rmdir "$mp" 2>/dev/null || true
+    echo "SSH 主机钥匙：旧系统分区里没找到（或挂载不了），新系统首次启动自动生成新钥匙。"
+}
+
+# BEGIN dd-ssh-inject
+# 把公钥/主机钥匙写进已挂载的新系统根目录。$1=根目录 $2=authorized_keys
+# 文件（可空）$3=主机钥匙目录（可空）。给了公钥就锁 root 密码 + 关密码登录；
+# 没给主机钥匙就清掉镜像自带共用钥匙、装首次启动生成单元。
+dd_ssh_inject() {
+    _root="$1"; _ak="$2"; _hk="$3"
+    if [ -n "$_ak" ] && [ -s "$_ak" ]; then
+        mkdir -p "$_root/root/.ssh" && chmod 700 "$_root/root/.ssh"
+        cp "$_ak" "$_root/root/.ssh/authorized_keys" && chmod 600 "$_root/root/.ssh/authorized_keys"
+        mkdir -p "$_root/etc/ssh/sshd_config.d"
+        {
+            echo "# Set by dd-install.sh: key-only root login."
+            echo "PermitRootLogin prohibit-password"
+            echo "PasswordAuthentication no"
+        } > "$_root/etc/ssh/sshd_config.d/10-dd-keyonly.conf"
+        if [ -f "$_root/etc/shadow" ]; then
+            sed -i 's|^root:[^:]*:|root:!*:|' "$_root/etc/shadow" 2>/dev/null || true
+        fi
+        echo "SSH 公钥已注入新系统，root 密码登录已锁（只许钥匙）。"
+    fi
+    if [ -n "$_hk" ] && ls "$_hk"/ssh_host_*_key >/dev/null 2>&1; then
+        mkdir -p "$_root/etc/ssh"
+        rm -f "$_root"/etc/ssh/ssh_host_*_key "$_root"/etc/ssh/ssh_host_*_key.pub
+        cp "$_hk"/ssh_host_*_key "$_root/etc/ssh/" 2>/dev/null || true
+        cp "$_hk"/ssh_host_*_key.pub "$_root/etc/ssh/" 2>/dev/null || true
+        chmod 600 "$_root"/etc/ssh/ssh_host_*_key 2>/dev/null || true
+        chmod 644 "$_root"/etc/ssh/ssh_host_*_key.pub 2>/dev/null || true
+        echo "SSH 主机钥匙已保留（指纹不变）。"
+    else
+        rm -f "$_root"/etc/ssh/ssh_host_*_key "$_root"/etc/ssh/ssh_host_*_key.pub
+        mkdir -p "$_root/etc/systemd/system/multi-user.target.wants"
+        {
+            echo "[Unit]"
+            echo "Description=Generate SSH host keys on first boot (dd-install)"
+            echo "ConditionPathExists=!/etc/ssh/ssh_host_ed25519_key"
+            echo "Before=ssh.service sshd.service"
+            echo ""
+            echo "[Service]"
+            echo "Type=oneshot"
+            echo "ExecStart=/usr/bin/ssh-keygen -A"
+            echo ""
+            echo "[Install]"
+            echo "WantedBy=multi-user.target"
+        } > "$_root/etc/systemd/system/dd-hostkey-gen.service"
+        ln -sf ../dd-hostkey-gen.service "$_root/etc/systemd/system/multi-user.target.wants/dd-hostkey-gen.service"
+        echo "SSH 主机钥匙：已清除镜像自带共用钥匙，新系统首次启动自动生成。"
+    fi
+    if [ -n "${SSH_PORT:-}" ] && [ "$SSH_PORT" != "22" ]; then
+        mkdir -p "$_root/etc/ssh/sshd_config.d"
+        echo "Port $SSH_PORT" > "$_root/etc/ssh/sshd_config.d/10-dd-port.conf"
+        echo "SSH 端口已设为 $SSH_PORT。"
+    fi
+}
+# END dd-ssh-inject
 
 # 一键模式：从当前运行系统自动检测静态网络（免手动输 --static-*）。
 # 检测：有默认路由的接口的 IPv4、默认网关、/etc/resolv.conf 前 1-2 个
@@ -149,6 +302,7 @@ run_oneclick() {
             [ -z "$STATIC_DNS" ] && STATIC_DNS="8.8.8.8"
         fi
     fi
+    resolve_ssh_material_oneclick
     INITRAMFS_URL="${INITRAMFS_URL_OVERRIDE:-$INITRAMFS_URL_DEFAULT}"
     echo "正在下载内存系统（initramfs，约 6MB）..."
     cd /tmp
@@ -160,8 +314,15 @@ run_oneclick() {
         echo "中止：内存系统 SHA 校验失败，旧系统未动。" >&2
         exit 1
     }
+    if [ -n "$SSH_KEY_CONTENT" ]; then
+        if ! gzip -dc dd-initramfs.cpio.gz 2>/dev/null | grep -ac 'usr/sbin/sshd' >/dev/null; then
+            echo "中止：下载的内存系统不带 sshd（旧版 initramfs），无法做钥匙注入/救援 SSH，旧系统未动。" >&2
+            echo "请等带 sshd 的新版 initramfs 发布，或用 --initramfs-url 指定新版地址后重试。" >&2
+            exit 1
+        fi
+    fi
     echo "正在预检镜像地址..."
-    if ! curl -L -I --retry 2 -o /dev/null -w "%{http_code}" "$PARTS_URL/debian13-minimal-dd.img.gz.part00" 2>/dev/null | grep -q '^2'; then
+    if ! curl -L -I --retry 2 -o /dev/null -w "%{http_code}" "$PARTS_URL/debian13-minimal-dd.img.gz.part00" 2>/dev/null | grep -c '^2' >/dev/null; then
         echo "中止：镜像地址预检未通过（可能网络问题），旧系统未动。" >&2
         exit 1
     fi
@@ -174,7 +335,9 @@ run_oneclick() {
     echo "正在把本机硬盘与网卡驱动打包进内存系统..."
     INITRD_PATH="/tmp/dd-initramfs.cpio.gz"
     MODDIR="/lib/modules/$(uname -r)"
-    if [ -d "$MODDIR" ]; then
+    SSH_MATERIAL=0
+    if [ -n "$SSH_KEY_CONTENT" ] || [ -n "$HOSTKEY_DIR" ]; then SSH_MATERIAL=1; fi
+    if [ -d "$MODDIR" ] || [ "$SSH_MATERIAL" -eq 1 ]; then
         DISK_BASE="$(basename "$DISK")"
         MOD_LIST_TMP="$(mktemp /tmp/dd-mods.XXXXXX)" || { echo "中止：无法创建临时文件，旧系统未动。" >&2; exit 1; }
         if command -v lsmod >/dev/null 2>&1; then
@@ -226,7 +389,7 @@ run_oneclick() {
         fi
         awk '!seen[$0]++' "$KO_LIST_TMP" > "$KO_LIST_TMP.uniq" 2>/dev/null || cp "$KO_LIST_TMP" "$KO_LIST_TMP.uniq" 2>/dev/null || true
         rm -f "$MOD_LIST_TMP" "$KO_LIST_TMP" || true
-        if [ -s "$KO_LIST_TMP.uniq" ]; then
+        if [ -s "$KO_LIST_TMP.uniq" ] || [ "$SSH_MATERIAL" -eq 1 ]; then
             # DD 前在好系统里先给全：缺解压工具就先装，装不上就 kexec 前中止，不进内存系统才发现。
             if grep -q '\.ko\.xz$' "$KO_LIST_TMP.uniq" 2>/dev/null && ! command -v xz >/dev/null 2>&1; then
                 echo "正在安装 xz-utils（解压 .ko.xz 驱动需要）..."
@@ -286,9 +449,24 @@ run_oneclick() {
             done < "$KO_LIST_TMP.uniq"
             rm -f "$KO_LIST_TMP.uniq" || true
             awk '!seen[$0]++' "$BUNDLE_DIR/lib/modules/load_order.txt" > "$BUNDLE_DIR/load_order.uniq" 2>/dev/null && mv "$BUNDLE_DIR/load_order.uniq" "$BUNDLE_DIR/lib/modules/load_order.txt" 2>/dev/null || true
-            if [ "$BUNDLED_N" -gt 0 ] && [ -s "$BUNDLE_DIR/lib/modules/load_order.txt" ]; then
+            # 注入 SSH 材料进内存系统：authorized_keys + 主机钥匙，
+            # /init 据此起救援 sshd 并在 DD 后写进新系统。
+            if [ "$SSH_MATERIAL" -eq 1 ]; then
+                mkdir -p "$BUNDLE_DIR/etc/dd-ssh/hostkeys"
+                if [ -n "$SSH_KEY_CONTENT" ]; then
+                    printf '%s\n' "$SSH_KEY_CONTENT" > "$BUNDLE_DIR/etc/dd-ssh/authorized_keys"
+                    chmod 600 "$BUNDLE_DIR/etc/dd-ssh/authorized_keys"
+                fi
+                if [ -n "$HOSTKEY_DIR" ]; then
+                    cp "$HOSTKEY_DIR"/ssh_host_*_key "$BUNDLE_DIR/etc/dd-ssh/hostkeys/" 2>/dev/null || true
+                    cp "$HOSTKEY_DIR"/ssh_host_*_key.pub "$BUNDLE_DIR/etc/dd-ssh/hostkeys/" 2>/dev/null || true
+                    chmod 600 "$BUNDLE_DIR"/etc/dd-ssh/hostkeys/ssh_host_*_key 2>/dev/null || true
+                fi
+                echo "SSH 材料已打包进内存系统（公钥注入 + 主机钥匙保留 + 救援 sshd）。"
+            fi
+            if { [ "$BUNDLED_N" -gt 0 ] && [ -s "$BUNDLE_DIR/lib/modules/load_order.txt" ]; } || [ "$SSH_MATERIAL" -eq 1 ]; then
                 if (cd "$BUNDLE_DIR" && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -9 > /tmp/dd-initramfs-bundled.cpio.gz); then
-                    if gzip -dc /tmp/dd-initramfs-bundled.cpio.gz | cpio -t 2>/dev/null | grep -q 'lib/modules/load_order.txt'; then
+                    if gzip -dc /tmp/dd-initramfs-bundled.cpio.gz | cpio -t 2>/dev/null | grep -cE 'lib/modules/load_order.txt|etc/dd-ssh/authorized_keys|etc/dd-ssh/hostkeys/' >/dev/null; then
                         INITRD_PATH="/tmp/dd-initramfs-bundled.cpio.gz"
                         echo "已打包 $BUNDLED_N 个模块进内存系统（含硬盘/网卡驱动与 btrfs，供 DD 后挂载新 root 写静态用）。"
                     else
@@ -320,7 +498,10 @@ run_oneclick() {
     echo
     echo "警告：一键 DD 将清空 $DISK 全部数据，且 kexec 触发后当前系统即消失！"
     echo "静态网络：IP=$STATIC_IP 网关=$STATIC_GW DNS=$STATIC_DNS（手动优先，未给则自动检测）；DD 完成后该静态会写进新系统，新系统启动即有 IP（DHCP 不通也不用再 VNC 一次）。"
-    echo "若内存阶段联网或下载失败，机器会停在内存系统里，需面板/VNC/救援恢复。"
+    if [ -n "$SSH_KEY_CONTENT" ]; then
+        echo "SSH：公钥注入新系统并锁 root 密码登录；内存阶段 sshd 在端口 $SSH_PORT（钥匙登录），失败可 SSH 进去看日志。"
+    fi
+    echo "若内存阶段联网或下载失败，机器会停在内存系统里，需面板/VNC/救援恢复（有钥匙时也可 SSH 进内存系统）。"
     echo "请确认你有面板/VNC/救援入口，且目标盘无重要数据。"
     if [ "$YES" -ne 1 ]; then
         read -rp "确认请完整输入 YES： " CONF
@@ -339,6 +520,7 @@ run_oneclick() {
     if [ -n "$STATIC_DNS" ]; then
         CMDLINE="$CMDLINE dd.static_dns=$STATIC_DNS"
     fi
+    CMDLINE="$CMDLINE dd.ssh_port=$SSH_PORT"
     echo "正在载入 kexec（内核 + 内存系统）..."
     if ! kexec -l "$KERNEL" --initrd="$INITRD_PATH" --append="$CMDLINE"; then
         echo "中止：kexec 载入失败，旧系统未动。" >&2
@@ -374,11 +556,35 @@ while [ $# -gt 0 ]; do
         --static-dns=*) STATIC_DNS="${1#--static-dns=}"; shift ;;
         --initramfs-url) INITRAMFS_URL_OVERRIDE="$2"; shift 2 ;;
         --initramfs-url=*) INITRAMFS_URL_OVERRIDE="${1#--initramfs-url=}"; shift ;;
+        --ssh-key) SSH_KEY_CONTENT="$2"; shift 2 ;;
+        --ssh-key=*) SSH_KEY_CONTENT="${1#--ssh-key=}"; shift ;;
+        --ssh-key-file)
+            [ -s "$2" ] || { echo "错误：--ssh-key-file 文件不存在或为空：$2" >&2; exit 1; }
+            SSH_KEY_CONTENT="$(cat "$2")"; shift 2 ;;
+        --ssh-key-file=*)
+            _kf="${1#--ssh-key-file=}"
+            [ -s "$_kf" ] || { echo "错误：--ssh-key-file 文件不存在或为空：$_kf" >&2; exit 1; }
+            SSH_KEY_CONTENT="$(cat "$_kf")"; shift ;;
+        --keep-hostkeys) KEEP_HOSTKEYS=1; shift ;;
+        --no-keep-hostkeys) KEEP_HOSTKEYS=0; shift ;;
+        --ssh-port) SSH_PORT="$2"; shift 2 ;;
+        --ssh-port=*) SSH_PORT="${1#--ssh-port=}"; shift ;;
         --) shift; break ;;
         -*) echo "未知参数：$1" >&2; exit 1 ;;
         *) if [ -z "$DISK" ]; then DISK="$1"; else echo "多余参数：$1" >&2; exit 1; fi; shift ;;
     esac
 done
+
+case "$SSH_PORT" in
+    "") ;;
+    *[!0-9]*) echo "错误：--ssh-port 必须是数字：$SSH_PORT" >&2; exit 1 ;;
+    *) if [ "$SSH_PORT" -lt 1 ] || [ "$SSH_PORT" -gt 65535 ]; then
+           echo "错误：--ssh-port 超出 1-65535：$SSH_PORT" >&2; exit 1
+       fi ;;
+esac
+if [ -n "$SSH_KEY_CONTENT" ]; then
+    validate_ssh_keys "$SSH_KEY_CONTENT" || exit 1
+fi
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "请用 root 运行本脚本" >&2
@@ -418,7 +624,7 @@ if [ "$DISK_TYPE" = "part" ]; then
     exit 1
 fi
 
-if lsblk -ln -o MOUNTPOINT "$DISK" 2>/dev/null | grep -q '[^[:space:]]'; then
+if lsblk -ln -o MOUNTPOINT "$DISK" 2>/dev/null | grep -c '[^[:space:]]' >/dev/null; then
     {
         echo "目标盘 $DISK 上有已挂载的分区，运行系统不能直接 DD（会写坏正在运行的系统）。"
         echo "请走救援模式，不要用后台 nohup 在运行系统里直接 DD："
@@ -498,6 +704,12 @@ if [ "$NEED_EXPAND" -eq 1 ] && [ "$HAVE_SGDISK" -ne 1 ] && [ "$HAVE_SFDISK" -ne 
     echo "警告：本环境没有 sgdisk 或 sfdisk，大盘无法挪 ESP，root 将无法扩满（系统仍可启动，root 保持约 926MB）。"
 fi
 
+scan_old_hostkeys
+if [ -n "$SSH_KEY_CONTENT" ]; then
+    echo "SSH 公钥：将注入新系统 root authorized_keys，并锁 root 密码登录。"
+else
+    echo "SSH 公钥：未给（新系统仍用镜像默认 root 密码，首次登录后立即改；建议带 --ssh-key 注入）。"
+fi
 echo
 echo "目标盘：$DISK"
 lsblk "$DISK"
@@ -649,6 +861,15 @@ if [ "$HAVE_BTRFS" -eq 1 ]; then
                 echo "未输入 IP，跳过静态配置，保持 DHCP。"
             fi
         fi
+        # SSH 钥匙注入 + 主机钥匙保留（P0）
+        _ak_file=""
+        if [ -n "$SSH_KEY_CONTENT" ]; then
+            _ak_file="$(mktemp /tmp/dd-authkeys.XXXXXX)"
+            printf '%s\n' "$SSH_KEY_CONTENT" > "$_ak_file"
+            chmod 600 "$_ak_file"
+        fi
+        dd_ssh_inject /tmp/ddfix "$_ak_file" "$HOSTKEY_DIR"
+        [ -n "$_ak_file" ] && rm -f "$_ak_file"
         umount /tmp/ddfix 2>/dev/null || true
         rmdir /tmp/ddfix 2>/dev/null || true
     else
@@ -671,7 +892,11 @@ echo
 echo "写入完成！接下来："
 echo "  1. 重启进入新系统（BIOS 与 UEFI 均可；若是救援模式，先在面板切回硬盘启动）"
 echo "  2. 首次启动 btrfs balance 约 1-3 分钟（会把元数据转 single，期间 df 显示偏小属正常）"
-echo "  3. 首次登录后立即修改 root 密码"
+if [ -n "$SSH_KEY_CONTENT" ]; then
+    echo "  3. SSH 只许钥匙登录（root 密码已锁），用注入的私钥连：ssh -p ${SSH_PORT:-22} root@<IP>"
+else
+    echo "  3. 首次登录后立即修改 root 密码（或下次带 --ssh-key 注入钥匙）"
+fi
 echo "  4. 核对：ip a（确认 IP，networkd 自动匹配网卡）、btrfs filesystem usage /（确认容量；df 在 btrfs 上显示偏小，以 usage 为准）"
-echo "  5. 若 SSH 报主机密钥变更（DD 后密钥变了），先清理旧密钥再连：ssh-keygen -R <IP>"
+echo "  5. 主机钥匙：保留成功则指纹不变；未保留则新系统生成新钥匙，SSH 报变更时先清理：ssh-keygen -R <IP>"
 echo "  6. 网络起不来时不要反复重装，先按 README 排查章节走（networkd 状态、静态配置、DNS）"
