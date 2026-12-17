@@ -42,7 +42,7 @@ IMAGE_SIZE_MIN=1073741824  # 1 GiB
 PART_SHAS="6168f46df6cde202ea87a810c49bd5c1cd402a84523454a5501a6eb9c89c08ed,f97bcd290142d8d1ce9f6f980702a9b6c7f3aff65a995114db687766d27fb6dc,6eedbcb98e6f5c9f445d0a9683a7366fd79b73693352764bebd71bbe06c61c62,5cf9fb355917b53b4df26863f58a64800c871e5f08aa0dba9364e2fce0295cbe,b30938bb6cea24038a6c89743644b598a7c38c49ac9206bcbd0dd7b8c8ff59ee"
 # 一键模式内存系统（initramfs）地址与 SHA
 INITRAMFS_URL_DEFAULT="https://raw.githubusercontent.com/snnae998/debian13-minimal-dd/main/initramfs-dd-v2.cpio.gz"
-INITRAMFS_SHA256="37022b623d0d0331c66572cdaeb5de449c1094ae7cbd9d5a6bc688aa4b26f7d0"
+INITRAMFS_SHA256="d8500767d35626ae993736184e1ecf2a3da0de6bdea6c66b6630ccba504e1a80"
 
 # v2 固定布局（1 GiB 镜像内，单位：512 字节扇区）
 ESP_START=1900544
@@ -249,7 +249,12 @@ dd_zram_inject() {
 # 成功（IP+网关都有）返回 0 并设置 DETECT_IP/DETECT_GW/DETECT_DNS；
 # 缺 IP 或缺网关返回 1（调用方在 kexec 前报错，不进内存系统）。
 detect_static() {
-    DETECT_IP=""; DETECT_GW=""; DETECT_DNS=""; DETECT_IP6=""; DETECT_GW6=""
+    DETECT_IP=""; DETECT_GW=""; DETECT_DNS=""; DETECT_IP6=""; DETECT_GW6=""; DETECT_DHCP=0
+    # DHCP-leased address is not static: flag it so the new system keeps
+    # DHCP instead of freezing today's lease as a static config.
+    if ip route show default 2>/dev/null | grep -q 'proto dhcp'; then
+        DETECT_DHCP=1
+    fi
     local nic="" gw="" ip=""
     nic="$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}' || true)"
     if [ -n "$nic" ]; then
@@ -362,8 +367,15 @@ run_oneclick() {
     fi
     # 静态参数：手动优先，缺失项自动检测补齐；都检测不到则 kexec 前报错。
     # （手动给的 --static-* 不会被覆盖；自动检测只填没给的项。）
+    DHCP_MODE=0
+    _manual_static=0
+    [ -n "$STATIC_IP" ] && _manual_static=1
     if [ -z "$STATIC_IP" ] || [ -z "$STATIC_GW" ] || [ -z "$STATIC_DNS" ] || [ -z "$STATIC_IP6" ]; then
         if detect_static; then
+            if [ "${DETECT_DHCP:-0}" = "1" ] && [ "$_manual_static" = "0" ]; then
+                DHCP_MODE=1
+                echo "检测到 DHCP（proto dhcp）：新系统保持 DHCP 自动拿 IP，当前租约仅作内存系统静态兜底。"
+            fi
             [ -z "$STATIC_IP" ] && STATIC_IP="$DETECT_IP"
             [ -z "$STATIC_GW" ] && STATIC_GW="$DETECT_GW"
             [ -z "$STATIC_DNS" ] && STATIC_DNS="$DETECT_DNS"
@@ -571,7 +583,11 @@ run_oneclick() {
     else
         echo "警告：一键 DD 将清空 $DISK 全部数据，且 kexec 触发后当前系统即消失！"
     fi
-    echo "静态网络：IP=$STATIC_IP 网关=$STATIC_GW DNS=$STATIC_DNS IPv6=${STATIC_IP6:-无} v6网关=${STATIC_GW6:-无}（手动优先，未给则自动检测）；DD 完成后该静态会写进新系统，新系统启动即有 IP（DHCP 不通也不用再 VNC 一次）。"
+    if [ "${DHCP_MODE:-0}" = "1" ]; then
+        echo "网络：DHCP 自动拿 IP（当前租约 IP=$STATIC_IP 网关=$STATIC_GW 仅作内存系统兜底，不写进新系统）。"
+    else
+        echo "静态网络：IP=$STATIC_IP 网关=$STATIC_GW DNS=$STATIC_DNS IPv6=${STATIC_IP6:-无} v6网关=${STATIC_GW6:-无}（手动优先，未给则自动检测）；DD 完成后该静态会写进新系统，新系统启动即有 IP（DHCP 不通也不用再 VNC 一次）。"
+    fi
     if [ -n "$SSH_KEY_CONTENT" ]; then
         echo "SSH：公钥注入新系统并锁 root 密码登录；内存阶段 sshd 在端口 $SSH_PORT（钥匙登录），失败可 SSH 进去看日志。"
     fi
@@ -600,7 +616,7 @@ run_oneclick() {
     fi
     [ -n "$STATIC_IP6" ] && CMDLINE="$CMDLINE dd.static_ip6=$STATIC_IP6"
     [ -n "$STATIC_GW6" ] && CMDLINE="$CMDLINE dd.static_gw6=$STATIC_GW6"
-    CMDLINE="$CMDLINE dd.ssh_port=$SSH_PORT dd.parallel=$PARALLEL dd.zram=$ZRAM"
+    CMDLINE="$CMDLINE dd.ssh_port=$SSH_PORT dd.parallel=$PARALLEL dd.zram=$ZRAM dd.dhcp=${DHCP_MODE:-0}"
     echo "正在载入 kexec（内核 + 内存系统）..."
     if ! kexec -l "$KERNEL" --initrd="$INITRD_PATH" --append="$CMDLINE"; then
         echo "中止：kexec 载入失败，旧系统未动。" >&2
