@@ -42,7 +42,7 @@ IMAGE_SIZE_MIN=1073741824  # 1 GiB
 PART_SHAS="6168f46df6cde202ea87a810c49bd5c1cd402a84523454a5501a6eb9c89c08ed,f97bcd290142d8d1ce9f6f980702a9b6c7f3aff65a995114db687766d27fb6dc,6eedbcb98e6f5c9f445d0a9683a7366fd79b73693352764bebd71bbe06c61c62,5cf9fb355917b53b4df26863f58a64800c871e5f08aa0dba9364e2fce0295cbe,b30938bb6cea24038a6c89743644b598a7c38c49ac9206bcbd0dd7b8c8ff59ee"
 # 一键模式内存系统（initramfs）地址与 SHA
 INITRAMFS_URL_DEFAULT="https://raw.githubusercontent.com/snnae998/debian13-minimal-dd/main/initramfs-dd-v2.cpio.gz"
-INITRAMFS_SHA256="3965ecdead2438b237c77a032b46b3ae43c3729fc58545d9b1c7d8ea66f4bd54"
+INITRAMFS_SHA256="aeafbfe67c81b21c6b9223aeab3e8c5f2c0f8ce4ac324eb24be7bdec091255c0"
 
 # v2 固定布局（1 GiB 镜像内，单位：512 字节扇区）
 ESP_START=1900544
@@ -196,6 +196,29 @@ dd_ssh_inject() {
     fi
 }
 # END dd-ssh-inject
+
+# --zram：给新系统装 zram swap 单元（小内存机防 OOM，大小=物理内存，上限2G）
+dd_zram_inject() {
+    [ "${DD_ZRAM:-0}" = "1" ] || return 0
+    _root="$1"
+    mkdir -p "$_root/etc/systemd/system/multi-user.target.wants"
+    {
+        echo "[Unit]"
+        echo "Description=zram swap (dd-install)"
+        echo "After=local-fs.target"
+        echo ""
+        echo "[Service]"
+        echo "Type=oneshot"
+        echo "RemainAfterExit=yes"
+        echo "ExecStart=/bin/sh -c 'modprobe zram num_devices=1; echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null; awk \"/MemTotal/{s=int(\$2*1024); if(s>2147483648)s=2147483648; print s}\" /proc/meminfo > /sys/block/zram0/disksize; mkswap /dev/zram0; swapon -p 100 /dev/zram0'"
+        echo "ExecStop=/bin/sh -c 'swapoff /dev/zram0; echo 1 > /sys/block/zram0/reset'"
+        echo ""
+        echo "[Install]"
+        echo "WantedBy=multi-user.target"
+    } > "$_root/etc/systemd/system/dd-zram.service"
+    ln -sf ../dd-zram.service "$_root/etc/systemd/system/multi-user.target.wants/dd-zram.service"
+    echo "zram swap 单元已写入新系统（lz4，大小=内存上限2G）。"
+}
 
 # 一键模式：从当前运行系统自动检测静态网络（免手动输 --static-*）。
 # 检测：有默认路由的接口的 IPv4、默认网关、/etc/resolv.conf 前 1-2 个
@@ -535,7 +558,7 @@ run_oneclick() {
     if [ -n "$STATIC_DNS" ]; then
         CMDLINE="$CMDLINE dd.static_dns=$STATIC_DNS"
     fi
-    CMDLINE="$CMDLINE dd.ssh_port=$SSH_PORT"
+    CMDLINE="$CMDLINE dd.ssh_port=$SSH_PORT dd.parallel=$PARALLEL dd.zram=$ZRAM"
     echo "正在载入 kexec（内核 + 内存系统）..."
     if ! kexec -l "$KERNEL" --initrd="$INITRD_PATH" --append="$CMDLINE"; then
         echo "中止：kexec 载入失败，旧系统未动。" >&2
@@ -552,6 +575,9 @@ run_oneclick() {
 
 ONECLICK=0
 RESCUE_KEXEC=0
+PARALLEL=3
+CN_MIRROR=0
+ZRAM=0
 YES=0
 FORCE=0
 DISK=""
@@ -564,6 +590,10 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --oneclick) ONECLICK=1; shift ;;
         --rescue-kexec) ONECLICK=1; RESCUE_KEXEC=1; shift ;;
+        --parallel) PARALLEL="$2"; shift 2 ;;
+        --parallel=*) PARALLEL="${1#--parallel=}"; shift ;;
+        --cn) CN_MIRROR=1; shift ;;
+        --zram) ZRAM=1; shift ;;
         --yes) YES=1; shift ;;
         --force) FORCE=1; shift ;;
         --static-ip) STATIC_IP="$2"; shift 2 ;;
@@ -606,6 +636,13 @@ if [ -n "$SSH_KEY_CONTENT" ]; then
     validate_ssh_keys "$SSH_KEY_CONTENT" || exit 1
 fi
 
+case "$PARALLEL" in ''|*[!0-9]*) echo "错误：--parallel 必须是数字" >&2; exit 1 ;; esac
+if [ "$CN_MIRROR" -eq 1 ]; then
+    PARTS_URL="https://gh-proxy.com/https://github.com/snnae998/debian13-minimal-dd/releases/download/v2.0"
+    INITRAMFS_URL_DEFAULT="https://gh-proxy.com/https://raw.githubusercontent.com/snnae998/debian13-minimal-dd/main/initramfs-dd-v2.cpio.gz"
+    echo "国内源（--cn）：经 gh-proxy.com 拉取，SHA 校验不变。"
+fi
+export DD_ZRAM="$ZRAM"
 if [ "$(id -u)" -ne 0 ]; then
     echo "请用 root 运行本脚本" >&2
     exit 1
@@ -752,29 +789,43 @@ cd /tmp
 # 小内存机器（715MB）会爆；流式同时只占一卷。
 echo "正在下载镜像分卷并流式写入 $DISK（共 5 卷，逐卷校验）..."
 rm -f /tmp/dd-part-failed
-(
+_dl_part() {
+    _i="$1"; _sha="$2"
+    for _try in 1 2 3; do
+        if curl -fsSL --retry 3 -o "/tmp/dd.img.gz.part$_i" "$PARTS_URL/debian13-minimal-dd.img.gz.part$_i" 2>>/tmp/dd-curl.log \
+           && echo "$_sha  /tmp/dd.img.gz.part$_i" | sha256sum -c - >/dev/null 2>&1; then
+            echo "part$_i OK" >&2; return 0
+        fi
+        rm -f "/tmp/dd.img.gz.part$_i"; sleep 2
+    done
+    echo "$_i" > /tmp/dd-part-failed; return 1
+}
+_t0=$(date +%s)
+if [ "$PARALLEL" -gt 1 ]; then
+    echo "并行下载 5 卷（并发 $PARALLEL）..."
     _old_ifs="$IFS"; IFS=','; set -- $PART_SHAS; IFS="$_old_ifs"
+    _pids=""
     for i in 00 01 02 03 04; do
         _sha="$1"; shift
-        _ok=0
-        for _try in 1 2 3; do
-            echo "下载 part$i（第 $_try/3 次）..." >&2
-            if curl -fsSL --retry 3 -o "/tmp/dd.img.gz.part$i" "$PARTS_URL/debian13-minimal-dd.img.gz.part$i" \
-               && echo "$_sha  /tmp/dd.img.gz.part$i" | sha256sum -c - >/dev/null 2>&1; then
-                _ok=1; break
-            fi
-            echo "part$i 下载或校验失败，重试..." >&2
-            rm -f "/tmp/dd.img.gz.part$i"
-            sleep 2
-        done
-        if [ "$_ok" -ne 1 ]; then
-            echo "$i" > /tmp/dd-part-failed
-            exit 1
-        fi
-        cat "/tmp/dd.img.gz.part$i" || exit 1
-        rm -f "/tmp/dd.img.gz.part$i"
+        _dl_part "$i" "$_sha" &
+        _pids="$_pids $!"
+        # 并发上限：等到运行数 < PARALLEL
+        while [ "$(jobs -rp | wc -l)" -ge "$PARALLEL" ]; do sleep 1; done
     done
-) | gzip -dc | dd of="$DISK" bs=4M status=progress conv=fsync && _dd_rc=(0 0 0) || _dd_rc=("${PIPESTATUS[@]}")
+    for _pid in $_pids; do wait "$_pid" || true; done
+else
+    echo "串行下载 5 卷..."
+    _old_ifs="$IFS"; IFS=','; set -- $PART_SHAS; IFS="$_old_ifs"
+    for i in 00 01 02 03 04; do _sha="$1"; shift; _dl_part "$i" "$_sha" || true; done
+fi
+echo "下载耗时 $(( $(date +%s) - _t0 ))s（并发 $PARALLEL）"
+if [ -f /tmp/dd-part-failed ]; then
+    echo "错误：part$(cat /tmp/dd-part-failed) 下载/校验 3 次失败，未写盘。" >&2
+    rm -f /tmp/dd.img.gz.part*
+    exit 1
+fi
+( for i in 00 01 02 03 04; do cat "/tmp/dd.img.gz.part$i" || exit 1; rm -f "/tmp/dd.img.gz.part$i"; done ) \
+  | gzip -dc | dd of="$DISK" bs=4M status=progress conv=fsync && _dd_rc=(0 0 0) || _dd_rc=("${PIPESTATUS[@]}")
 sync
 if [ -f /tmp/dd-part-failed ]; then
     echo "错误：part$(cat /tmp/dd-part-failed) 下载/校验 3 次失败，写盘中止（目标盘已部分写入，需重跑或救援恢复）。" >&2
@@ -977,6 +1028,7 @@ if [ "$HAVE_BTRFS" -eq 1 ]; then
             chmod 600 "$_ak_file"
         fi
         dd_ssh_inject /tmp/ddfix "$_ak_file" "$HOSTKEY_DIR"
+        dd_zram_inject /tmp/ddfix
         [ -n "$_ak_file" ] && rm -f "$_ak_file"
         umount /tmp/ddfix 2>/dev/null || true
         rmdir /tmp/ddfix 2>/dev/null || true
