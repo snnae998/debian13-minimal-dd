@@ -42,7 +42,7 @@ IMAGE_SIZE_MIN=1073741824  # 1 GiB
 PART_SHAS="6168f46df6cde202ea87a810c49bd5c1cd402a84523454a5501a6eb9c89c08ed,f97bcd290142d8d1ce9f6f980702a9b6c7f3aff65a995114db687766d27fb6dc,6eedbcb98e6f5c9f445d0a9683a7366fd79b73693352764bebd71bbe06c61c62,5cf9fb355917b53b4df26863f58a64800c871e5f08aa0dba9364e2fce0295cbe,b30938bb6cea24038a6c89743644b598a7c38c49ac9206bcbd0dd7b8c8ff59ee"
 # 一键模式内存系统（initramfs）地址与 SHA
 INITRAMFS_URL_DEFAULT="https://raw.githubusercontent.com/snnae998/debian13-minimal-dd/main/initramfs-dd-v2.cpio.gz"
-INITRAMFS_SHA256="aeafbfe67c81b21c6b9223aeab3e8c5f2c0f8ce4ac324eb24be7bdec091255c0"
+INITRAMFS_SHA256="189af61918020dbd204b343996b71e39a993e7d3bf46c896bf8608d1dc73b630"
 
 # v2 固定布局（1 GiB 镜像内，单位：512 字节扇区）
 ESP_START=1900544
@@ -83,6 +83,22 @@ validate_ssh_keys() {
 $1
 EOF
     [ "$ok" -eq 1 ] || { echo "错误：--ssh-key 为空。" >&2; return 1; }
+    # 有 ssh-keygen 时真解析每一行，防 "ssh-ed25519 AAAA垃圾" 混过去装完登不上
+    if command -v ssh-keygen >/dev/null 2>&1; then
+        local _kf; _kf="$(mktemp /tmp/dd-keycheck.XXXXXX)" || return 0
+        while IFS= read -r line; do
+            case "$line" in ""|"#"*) continue ;; esac
+            printf '%s\n' "$line" > "$_kf"
+            if ! ssh-keygen -l -f "$_kf" >/dev/null 2>&1; then
+                rm -f "$_kf"
+                echo "错误：--ssh-key 有一行公钥解析失败（ssh-keygen 不认），请核对完整公钥。" >&2
+                return 1
+            fi
+        done <<EOF
+$1
+EOF
+        rm -f "$_kf"
+    fi
 }
 
 # 一键模式：解析要注入的公钥与主机钥匙、SSH 端口（kexec 前，旧系统未动）。
@@ -201,6 +217,12 @@ dd_ssh_inject() {
 dd_zram_inject() {
     [ "${DD_ZRAM:-0}" = "1" ] || return 0
     _root="$1"
+    # 大小在注入时按本机内存算好写死进单元：systemd 会吞 ExecStart 里的 $2，
+    # 运行时 awk 取字段必挂（FXT 实测），不要在单元里用 $ 字段。
+    _mem_kb="$(awk '/MemTotal/{print $2}' /proc/meminfo 2>/dev/null)"
+    case "$_mem_kb" in ''|*[!0-9]*) _mem_kb=524288 ;; esac
+    _zsize=$((_mem_kb * 1024))
+    [ "$_zsize" -gt 2147483648 ] && _zsize=2147483648
     mkdir -p "$_root/etc/systemd/system/multi-user.target.wants"
     {
         echo "[Unit]"
@@ -210,7 +232,7 @@ dd_zram_inject() {
         echo "[Service]"
         echo "Type=oneshot"
         echo "RemainAfterExit=yes"
-        echo "ExecStart=/bin/sh -c 'modprobe zram num_devices=1; echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null; awk \"/MemTotal/{s=int(\$2*1024); if(s>2147483648)s=2147483648; print s}\" /proc/meminfo > /sys/block/zram0/disksize; mkswap /dev/zram0; swapon -p 100 /dev/zram0'"
+        echo "ExecStart=/bin/sh -c 'modprobe zram num_devices=1; echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null; echo $_zsize > /sys/block/zram0/disksize; mkswap /dev/zram0; swapon -p 100 /dev/zram0'"
         echo "ExecStop=/bin/sh -c 'swapoff /dev/zram0; echo 1 > /sys/block/zram0/reset'"
         echo ""
         echo "[Install]"
@@ -637,6 +659,7 @@ if [ -n "$SSH_KEY_CONTENT" ]; then
 fi
 
 case "$PARALLEL" in ''|*[!0-9]*) echo "错误：--parallel 必须是数字" >&2; exit 1 ;; esac
+if [ "$PARALLEL" -lt 1 ] || [ "$PARALLEL" -gt 5 ]; then echo "错误：--parallel 须在 1-5（共 5 卷）" >&2; exit 1; fi
 if [ "$CN_MIRROR" -eq 1 ]; then
     PARTS_URL="https://gh-proxy.com/https://github.com/snnae998/debian13-minimal-dd/releases/download/v2.0"
     INITRAMFS_URL_DEFAULT="https://gh-proxy.com/https://raw.githubusercontent.com/snnae998/debian13-minimal-dd/main/initramfs-dd-v2.cpio.gz"
@@ -828,8 +851,12 @@ if [ -f /tmp/dd-part-failed ]; then
     rm -f /tmp/dd.img.gz.part*
     exit 1
 fi
+# busybox dd（内存救援系统）不支持 status=progress / conv=fsync，先探测再选参数
+_dd_opts=""
+if echo x | dd of=/dev/null status=progress 2>/dev/null; then _dd_opts="status=progress"; fi
+if echo x | dd of=/tmp/dd-conv-probe conv=fsync 2>/dev/null; then _dd_opts="$_dd_opts conv=fsync"; rm -f /tmp/dd-conv-probe; fi
 ( for i in 00 01 02 03 04; do cat "/tmp/dd.img.gz.part$i" || exit 1; rm -f "/tmp/dd.img.gz.part$i"; done ) \
-  | gzip -dc | dd of="$DISK" bs=4M status=progress conv=fsync && _dd_rc=(0 0 0) || _dd_rc=("${PIPESTATUS[@]}")
+  | gzip -dc | dd of="$DISK" bs=4M $_dd_opts && _dd_rc=(0 0 0) || _dd_rc=("${PIPESTATUS[@]}")
 sync
 if [ -f /tmp/dd-part-failed ]; then
     echo "错误：part$(cat /tmp/dd-part-failed) 下载/校验 3 次失败，写盘中止（目标盘已部分写入，需重跑或救援恢复）。" >&2
