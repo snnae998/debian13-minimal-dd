@@ -42,7 +42,7 @@ IMAGE_SIZE_MIN=1073741824  # 1 GiB
 PART_SHAS="6168f46df6cde202ea87a810c49bd5c1cd402a84523454a5501a6eb9c89c08ed,f97bcd290142d8d1ce9f6f980702a9b6c7f3aff65a995114db687766d27fb6dc,6eedbcb98e6f5c9f445d0a9683a7366fd79b73693352764bebd71bbe06c61c62,5cf9fb355917b53b4df26863f58a64800c871e5f08aa0dba9364e2fce0295cbe,b30938bb6cea24038a6c89743644b598a7c38c49ac9206bcbd0dd7b8c8ff59ee"
 # 一键模式内存系统（initramfs）地址与 SHA
 INITRAMFS_URL_DEFAULT="https://raw.githubusercontent.com/snnae998/debian13-minimal-dd/main/initramfs-dd-v2.cpio.gz"
-INITRAMFS_SHA256="189af61918020dbd204b343996b71e39a993e7d3bf46c896bf8608d1dc73b630"
+INITRAMFS_SHA256="37022b623d0d0331c66572cdaeb5de449c1094ae7cbd9d5a6bc688aa4b26f7d0"
 
 # v2 固定布局（1 GiB 镜像内，单位：512 字节扇区）
 ESP_START=1900544
@@ -249,12 +249,18 @@ dd_zram_inject() {
 # 成功（IP+网关都有）返回 0 并设置 DETECT_IP/DETECT_GW/DETECT_DNS；
 # 缺 IP 或缺网关返回 1（调用方在 kexec 前报错，不进内存系统）。
 detect_static() {
-    DETECT_IP=""; DETECT_GW=""; DETECT_DNS=""
+    DETECT_IP=""; DETECT_GW=""; DETECT_DNS=""; DETECT_IP6=""; DETECT_GW6=""
     local nic="" gw="" ip=""
     nic="$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}' || true)"
     if [ -n "$nic" ]; then
         ip="$(ip -4 addr show dev "$nic" 2>/dev/null | awk '/inet / {print $2; exit}' || true)"
         gw="$(ip route show default 2>/dev/null | awk '/default/ {print $3; exit}' || true)"
+    fi
+    nic6="$(ip -6 route show default 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i=="dev") print $(i+1); exit}' || true)"
+    if [ -n "$nic6" ]; then
+        DETECT_IP6="$(ip -6 addr show dev "$nic6" scope global 2>/dev/null | awk '/inet6 / {print $2; exit}' || true)"
+        DETECT_GW6="$(ip -6 route show default 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i=="via") print $(i+1); exit}' || true)"
+        [ -n "$DETECT_IP6" ] || DETECT_GW6=""
     fi
     if [ -n "$ip" ] && [ -n "$gw" ]; then
         DETECT_IP="$ip"; DETECT_GW="$gw"
@@ -356,12 +362,14 @@ run_oneclick() {
     fi
     # 静态参数：手动优先，缺失项自动检测补齐；都检测不到则 kexec 前报错。
     # （手动给的 --static-* 不会被覆盖；自动检测只填没给的项。）
-    if [ -z "$STATIC_IP" ] || [ -z "$STATIC_GW" ] || [ -z "$STATIC_DNS" ]; then
+    if [ -z "$STATIC_IP" ] || [ -z "$STATIC_GW" ] || [ -z "$STATIC_DNS" ] || [ -z "$STATIC_IP6" ]; then
         if detect_static; then
             [ -z "$STATIC_IP" ] && STATIC_IP="$DETECT_IP"
             [ -z "$STATIC_GW" ] && STATIC_GW="$DETECT_GW"
             [ -z "$STATIC_DNS" ] && STATIC_DNS="$DETECT_DNS"
-            echo "静态网络（手动+自动）：IP=$STATIC_IP 网关=$STATIC_GW DNS=$STATIC_DNS"
+            [ -z "$STATIC_IP6" ] && STATIC_IP6="$DETECT_IP6"
+            [ -z "$STATIC_GW6" ] && STATIC_GW6="$DETECT_GW6"
+            echo "静态网络（手动+自动）：IP=$STATIC_IP 网关=$STATIC_GW DNS=$STATIC_DNS IPv6=${STATIC_IP6:-无} v6网关=${STATIC_GW6:-无}"
         else
             # 检测失败：若已手动给了 IP+网关，则不算失败（DNS 可默认），继续；
             # 否则（缺 IP 或缺网关）kexec 前报错，不进内存系统。
@@ -563,7 +571,7 @@ run_oneclick() {
     else
         echo "警告：一键 DD 将清空 $DISK 全部数据，且 kexec 触发后当前系统即消失！"
     fi
-    echo "静态网络：IP=$STATIC_IP 网关=$STATIC_GW DNS=$STATIC_DNS（手动优先，未给则自动检测）；DD 完成后该静态会写进新系统，新系统启动即有 IP（DHCP 不通也不用再 VNC 一次）。"
+    echo "静态网络：IP=$STATIC_IP 网关=$STATIC_GW DNS=$STATIC_DNS IPv6=${STATIC_IP6:-无} v6网关=${STATIC_GW6:-无}（手动优先，未给则自动检测）；DD 完成后该静态会写进新系统，新系统启动即有 IP（DHCP 不通也不用再 VNC 一次）。"
     if [ -n "$SSH_KEY_CONTENT" ]; then
         echo "SSH：公钥注入新系统并锁 root 密码登录；内存阶段 sshd 在端口 $SSH_PORT（钥匙登录），失败可 SSH 进去看日志。"
     fi
@@ -590,6 +598,8 @@ run_oneclick() {
     if [ -n "$STATIC_DNS" ]; then
         CMDLINE="$CMDLINE dd.static_dns=$STATIC_DNS"
     fi
+    [ -n "$STATIC_IP6" ] && CMDLINE="$CMDLINE dd.static_ip6=$STATIC_IP6"
+    [ -n "$STATIC_GW6" ] && CMDLINE="$CMDLINE dd.static_gw6=$STATIC_GW6"
     CMDLINE="$CMDLINE dd.ssh_port=$SSH_PORT dd.parallel=$PARALLEL dd.zram=$ZRAM"
     echo "正在载入 kexec（内核 + 内存系统）..."
     if ! kexec -l "$KERNEL" --initrd="$INITRD_PATH" --append="$CMDLINE"; then
@@ -616,6 +626,8 @@ DISK=""
 STATIC_IP=""
 STATIC_GW=""
 STATIC_DNS=""
+STATIC_IP6=""
+STATIC_GW6=""
 INITRAMFS_URL_OVERRIDE=""
 NEW_HOSTNAME=""
 while [ $# -gt 0 ]; do
@@ -634,6 +646,10 @@ while [ $# -gt 0 ]; do
         --static-gw=*) STATIC_GW="${1#--static-gw=}"; shift ;;
         --static-dns) STATIC_DNS="$2"; shift 2 ;;
         --static-dns=*) STATIC_DNS="${1#--static-dns=}"; shift ;;
+        --static-ip6) STATIC_IP6="$2"; shift 2 ;;
+        --static-ip6=*) STATIC_IP6="${1#--static-ip6=}"; shift ;;
+        --static-gw6) STATIC_GW6="$2"; shift 2 ;;
+        --static-gw6=*) STATIC_GW6="${1#--static-gw6=}"; shift ;;
         --initramfs-url) INITRAMFS_URL_OVERRIDE="$2"; shift 2 ;;
         --initramfs-url=*) INITRAMFS_URL_OVERRIDE="${1#--initramfs-url=}"; shift ;;
         --ssh-key) SSH_KEY_CONTENT="$2"; shift 2 ;;
@@ -1000,6 +1016,10 @@ if [ "$HAVE_BTRFS" -eq 1 ]; then
                     */32) ;;
                     *) [ -n "$STATIC_GW" ] && echo "Gateway=$STATIC_GW" ;;
                 esac
+                if [ -n "$STATIC_IP6" ]; then
+                    case "$STATIC_IP6" in */*) echo "Address=$STATIC_IP6" ;; *) echo "Address=$STATIC_IP6/64" ;; esac
+                    case "$STATIC_IP6" in */128) ;; *) [ -n "$STATIC_GW6" ] && echo "Gateway=$STATIC_GW6" ;; esac
+                fi
                 for _d in $_dns_list; do echo "DNS=$_d"; done
             } > /tmp/ddfix/etc/systemd/network/10-static.network
             case "$_addr" in
@@ -1007,6 +1027,9 @@ if [ "$HAVE_BTRFS" -eq 1 ]; then
                     if [ -n "$STATIC_GW" ]; then
                         { echo ""; echo "[Route]"; echo "Destination=0.0.0.0/0"; echo "Gateway=$STATIC_GW"; echo "GatewayOnLink=yes"; } >> /tmp/ddfix/etc/systemd/network/10-static.network
                     fi ;;
+            esac
+            case "$STATIC_IP6" in
+                */128) [ -n "$STATIC_GW6" ] && { echo ""; echo "[Route]"; echo "Destination=::/0"; echo "Gateway=$STATIC_GW6"; echo "GatewayOnLink=yes"; } >> /tmp/ddfix/etc/systemd/network/10-static.network ;;
             esac
             rm -f /tmp/ddfix/etc/systemd/network/10-dhcp.network
             {
