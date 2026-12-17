@@ -37,7 +37,7 @@ IMAGE_SIZE_MIN=1073741824  # 1 GiB
 PART_SHAS="6168f46df6cde202ea87a810c49bd5c1cd402a84523454a5501a6eb9c89c08ed,f97bcd290142d8d1ce9f6f980702a9b6c7f3aff65a995114db687766d27fb6dc,6eedbcb98e6f5c9f445d0a9683a7366fd79b73693352764bebd71bbe06c61c62,5cf9fb355917b53b4df26863f58a64800c871e5f08aa0dba9364e2fce0295cbe,b30938bb6cea24038a6c89743644b598a7c38c49ac9206bcbd0dd7b8c8ff59ee"
 # 一键模式内存系统（initramfs）地址与 SHA
 INITRAMFS_URL_DEFAULT="https://raw.githubusercontent.com/snnae998/debian13-minimal-dd/main/initramfs-dd-v2.cpio.gz"
-INITRAMFS_SHA256="63428fbeb8dcc3935cf7b352bfa96a79635eac8fe2d668fd2d20d68b289971b6"
+INITRAMFS_SHA256="7ccce831fbe871a103abf76b9366dbfa2ccc535da3b03172694ba35162b8a3c1"
 
 # v2 固定布局（1 GiB 镜像内，单位：512 字节扇区）
 ESP_START=1900544
@@ -845,9 +845,15 @@ if [ "$HAVE_BTRFS" -eq 1 ]; then
                     echo ""
                     echo "[Network]"
                     echo "Address=$STATIC_IP/$STATIC_PREFIX"
-                    echo "Gateway=$STATIC_GW"
+                    case "$STATIC_PREFIX" in
+                        32) ;;
+                        *) echo "Gateway=$STATIC_GW" ;;
+                    esac
                     echo "DNS=$STATIC_DNS"
                 } > /tmp/ddfix/etc/systemd/network/10-static.network
+                if [ "$STATIC_PREFIX" = "32" ] && [ -n "$STATIC_GW" ]; then
+                    { echo ""; echo "[Route]"; echo "Destination=0.0.0.0/0"; echo "Gateway=$STATIC_GW"; echo "GatewayOnLink=yes"; } >> /tmp/ddfix/etc/systemd/network/10-static.network
+                fi
                 rm -f /tmp/ddfix/etc/systemd/network/10-dhcp.network
                 # 镜像里没有 resolved，networkd 的 DNS= 不会写 resolv.conf；静态时必须同时写 resolv.conf。
                 {
