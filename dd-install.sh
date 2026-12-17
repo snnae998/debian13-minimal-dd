@@ -36,13 +36,13 @@
 set -euo pipefail
 
 PARTS_URL="https://github.com/snnae998/debian13-minimal-dd/releases/download/v2.0"
-IMAGE_SHA256="59a35aa7026c42cfb0717954824464319d930e5c9c24115995650aa36c88803b"
+IMAGE_SHA256="d3cf1d67bfa3bc8404baa03e6f60ba8630b866fad6db3831d84319c3d3e101eb"
 IMAGE_SIZE_MIN=1073741824  # 1 GiB
 # v2 分卷 SHA（逗号分隔，供一键模式内存阶段逐卷校验）
-PART_SHAS="6168f46df6cde202ea87a810c49bd5c1cd402a84523454a5501a6eb9c89c08ed,f97bcd290142d8d1ce9f6f980702a9b6c7f3aff65a995114db687766d27fb6dc,6eedbcb98e6f5c9f445d0a9683a7366fd79b73693352764bebd71bbe06c61c62,5cf9fb355917b53b4df26863f58a64800c871e5f08aa0dba9364e2fce0295cbe,b30938bb6cea24038a6c89743644b598a7c38c49ac9206bcbd0dd7b8c8ff59ee"
+PART_SHAS="86181856a00ef962d8b39b9c4bf1c3287814868fcf6b6d22ee9e6d96d6c6f681,42105b256c53d39b4f2c8a69fd00256fe39e0477ea16c4e4ecbb873c4a79a1c6,7f83fd564bdb376c536f91faf0a13499ffa706308c6d04f7ad1300918e0ec9f4,adfa05b60acbb726a0d7663f392f285421403f7a5793bb698b21b97bc0477aaa,4ad39461bd4607ff62b0148fcb0e9d3df127c779578ba086e81015ca24af92b7"
 # 一键模式内存系统（initramfs）地址与 SHA
 INITRAMFS_URL_DEFAULT="https://raw.githubusercontent.com/snnae998/debian13-minimal-dd/main/initramfs-dd-v2.cpio.gz"
-INITRAMFS_SHA256="d8500767d35626ae993736184e1ecf2a3da0de6bdea6c66b6630ccba504e1a80"
+INITRAMFS_SHA256="87f9e01f02862c02a21e5eeafbdfef1f6a5b22df63aab82b65bff4853ae1b643"
 
 # v2 固定布局（1 GiB 镜像内，单位：512 字节扇区）
 ESP_START=1900544
@@ -617,6 +617,7 @@ run_oneclick() {
     [ -n "$STATIC_IP6" ] && CMDLINE="$CMDLINE dd.static_ip6=$STATIC_IP6"
     [ -n "$STATIC_GW6" ] && CMDLINE="$CMDLINE dd.static_gw6=$STATIC_GW6"
     CMDLINE="$CMDLINE dd.ssh_port=$SSH_PORT dd.parallel=$PARALLEL dd.zram=$ZRAM dd.dhcp=${DHCP_MODE:-0}"
+    [ -n "${NEW_HOSTNAME:-}" ] && CMDLINE="$CMDLINE dd.hostname=$NEW_HOSTNAME"
     echo "正在载入 kexec（内核 + 内存系统）..."
     if ! kexec -l "$KERNEL" --initrd="$INITRD_PATH" --append="$CMDLINE"; then
         echo "中止：kexec 载入失败，旧系统未动。" >&2
@@ -700,6 +701,20 @@ if [ -n "$SSH_KEY_CONTENT" ]; then
     validate_ssh_keys "$SSH_KEY_CONTENT" || exit 1
 fi
 
+# 主机名：--hostname 优先；没给时先看救援 cmdline 的 dd.hostname，
+# 一键模式再默认带入当前系统 hostname（重装后名字不变）；救援直跑不猜救援机名。
+if [ -z "$NEW_HOSTNAME" ]; then
+    for _tok in $(cat /proc/cmdline 2>/dev/null); do
+        case "$_tok" in dd.hostname=*) NEW_HOSTNAME="${_tok#dd.hostname=}" ;; esac
+    done
+fi
+if [ -z "$NEW_HOSTNAME" ] && [ "$ONECLICK" -eq 1 ]; then
+    NEW_HOSTNAME="$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || true)"
+fi
+case "$NEW_HOSTNAME" in
+    "") ;;
+    *[!A-Za-z0-9.-]*|-*|.*|*-|*.) echo "错误：--hostname 不合法：$NEW_HOSTNAME" >&2; exit 1 ;;
+esac
 case "$PARALLEL" in ''|*[!0-9]*) echo "错误：--parallel 必须是数字" >&2; exit 1 ;; esac
 if [ "$PARALLEL" -lt 1 ] || [ "$PARALLEL" -gt 5 ]; then echo "错误：--parallel 须在 1-5（共 5 卷）" >&2; exit 1; fi
 if [ "$CN_MIRROR" -eq 1 ]; then
@@ -1002,16 +1017,18 @@ if [ "$HAVE_BTRFS" -eq 1 ]; then
                 echo "btrfs 扩容失败，首次启动后手动执行：btrfs filesystem resize max /"
             fi
         fi
-        # 主机名：--hostname 给了就写；交互模式才问（--yes 不问）
+        # 主机名：--hostname/救援 cmdline 给了就写；交互模式才问（--yes 不问）
+        if [ -z "${NEW_HOSTNAME:-}" ] && [ "$YES" -ne 1 ]; then
+            read -rp "主机名（留空保持镜像默认 debian13，直接回车跳过）: " NEW_HOST || true
+            NEW_HOSTNAME="${NEW_HOST:-}"
+        fi
         if [ -n "${NEW_HOSTNAME:-}" ]; then
             echo "$NEW_HOSTNAME" > /tmp/ddfix/etc/hostname
-            echo "主机名已设为 $NEW_HOSTNAME。"
-        elif [ "$YES" -ne 1 ]; then
-            read -rp "主机名（留空保持默认，直接回车跳过）: " NEW_HOST || true
-            if [ -n "${NEW_HOST:-}" ]; then
-                echo "$NEW_HOST" > /tmp/ddfix/etc/hostname
-                echo "主机名已设为 $NEW_HOST。"
+            if [ -f /tmp/ddfix/etc/hosts ]; then
+                sed -i "s/^127\.0\.1\.1.*/127.0.1.1\t$NEW_HOSTNAME/" /tmp/ddfix/etc/hosts 2>/dev/null || true
+                grep -q "^127\.0\.1\.1" /tmp/ddfix/etc/hosts 2>/dev/null || echo "127.0.1.1	$NEW_HOSTNAME" >> /tmp/ddfix/etc/hosts
             fi
+            echo "主机名已设为 $NEW_HOSTNAME。"
         fi
         # 静态网络：给了 --static-ip 直接写（/32 自动 onlink），不再交互；
         # 没给且非 --yes 才交互询问；--yes 且没给静态 = 保持 DHCP。

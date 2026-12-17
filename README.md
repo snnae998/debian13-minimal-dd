@@ -36,7 +36,7 @@ bash dd-install.sh --oneclick /dev/sda --cn --parallel 3 --zram
 
 ## 网络自动检测与注入（静态 / on-link / IPv6）
 
-不带静态参数时，脚本自动检测当前系统的 IPv4 地址/前缀、网关、DNS，以及全局 IPv6 地址与 v6 网关，内存系统与新系统都按检测结果配置，装完即通、不用 VNC 改网。手动参数优先于检测：`--static-ip <地址/前缀>`、`--static-gw <网关>`、`--static-dns <DNS>`、`--static-ip6 <地址/前缀>`、`--static-gw6 <v6网关>`；`--hostname <名字>` 设新系统主机名。
+不带静态参数时，脚本自动检测当前系统的 IPv4 地址/前缀、网关、DNS，以及全局 IPv6 地址与 v6 网关，内存系统与新系统都按检测结果配置，装完即通、不用 VNC 改网。手动参数优先于检测：`--static-ip <地址/前缀>`、`--static-gw <网关>`、`--static-dns <DNS>`、`--static-ip6 <地址/前缀>`、`--static-gw6 <v6网关>`；`--hostname <名字>` 设新系统主机名；一键模式没给时默认带入当前系统 hostname，重装后名字不变；镜像默认 hostname 为 `debian13`。
 
 - **/32 + 子网外网关（on-link）**：商家 routed 配置常见形态（地址 /32、网关不在子网内）。脚本自动识别并写 `[Route] GatewayOnLink=yes`，内存系统路由也带 `onlink`；IPv6 /128 同理自动 onlink。普通静态（网关在子网内）走常规写法。纯 DHCP 时保持 DHCP 行为，不写静态文件。
 - **IPv6 双栈**：检测到全局 v6 时自动注入，新系统 `10-static.network` 含 v6 Address/Gateway 两行，v4/v6 默认路由均为 static。
@@ -136,12 +136,13 @@ growpart /dev/vda 2 && btrfs filesystem resize max /
 - **FXT（715MB/5G，/32 + 网关 100.100.0.0 onlink）**：工具箱菜单 13 kexec 一键（onlink 注入、救援 SSH、指纹不变）、产品救援 `--rescue-kexec` + 救援 DD（全程约 132 秒）、一键 `--cn` + `--zram`（约 3 分钟）、断网模拟未写盘、选盘保护（分区/坏盘/已挂载/坏参数全拦截）、钥匙矩阵（正确钥匙通、密码拒、错钥匙拒、root 锁定）、卸掉 kexec-tools 后脚本自动装回并完整重装。
 - **RN（1.5G/35G，静态 /26 + 全局 IPv6）**：一键重装 IPv6 双栈注入（v6 出网正常）、指纹不变、扩盘满 35G、业务恢复脚本终验。
 - 测速：250MB 五卷串行约 4 秒、并行 3 约 2 秒、`--cn` 并行约 4 秒。
-- **DHCP 与 UEFI**：虚拟机已验（DHCP 起网、双启动镜像），真机待补——验收机均为静态/BIOS，未做真机宣称。
+- **AliCloud-04（431MB/1G，DHCP）**：菜单 13 一键带 zram 真机验 DHCP 自动拿 IP、EIP 出口不变、指纹不变、业务恢复。
+- **UEFI**：虚拟机已验双启动镜像，真机待补，未做真机宣称。
 
 ## 校验
 
 - 文件：`debian13-minimal-dd.img.gz.part00`～`part04`（5 个分卷，共约 239MB，见 Releases v2.0；合并后即为 `debian13-minimal-dd.img.gz`）
-- 合并后 SHA256：`59a35aa7026c42cfb0717954824464319d930e5c9c24115995650aa36c88803b`
+- 合并后 SHA256：`d3cf1d67bfa3bc8404baa03e6f60ba8630b866fad6db3831d84319c3d3e101eb`
 
 ## 来源
 
