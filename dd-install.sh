@@ -107,7 +107,7 @@ resolve_ssh_material_oneclick() {
         echo "SSH 主机钥匙：按 --no-keep-hostkeys 不保留，新系统首次启动自动生成。"
     fi
     if [ -z "$SSH_PORT" ]; then
-        SSH_PORT="$(awk '/^[[:space:]]*Port[[:space:]]+/ {print $2; exit}' /etc/ssh/sshd_config 2>/dev/null || true)"
+        SSH_PORT="$(awk '/^[[:space:]]*Port[[:space:]]+/ {print $2; exit}' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null || true)"
         case "$SSH_PORT" in ''|*[!0-9]*) SSH_PORT=22 ;; esac
     fi
     echo "SSH 端口：$SSH_PORT（内存救援 sshd 与新系统 sshd 同端口）。"
