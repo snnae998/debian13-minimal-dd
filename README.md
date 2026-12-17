@@ -2,7 +2,7 @@
 
 基于上游 [ninjayo/debian13-minimal-for1gdisk](https://github.com/ninjayo/debian13-minimal-for1gdisk) v1.0 的 qcow2 转制的 raw DD 镜像（`.img.gz`），可直接 `dd` 到 VPS 硬盘。
 
-当前版本 **v2.0**：BIOS + UEFI 双启动；网络改 systemd-networkd 自动匹配网卡（不再写死网卡名）。
+当前版本 **v2.0**：BIOS + UEFI 双启动；网络改 systemd-networkd 自动匹配网卡（不再写死网卡名）。重装脚本 `dd-install.sh` 支持一键 kexec、产品救援、救援 DD 三种路径，带 SSH 钥匙注入、主机指纹保留、静态 IPv4/IPv6（含 /32 on-link 网关）自动检测注入、分卷并行下载、国内源与 zram；也可经 [VPS 工具箱](https://github.com/snnae998/vps-toolbox) 菜单 13 交互重装（见下「工具箱菜单 13」）。
 
 ## 规格
 
@@ -17,20 +17,56 @@
 
 ## 一键 DD（运行系统中，kexec 版）
 
-在运行中的系统里直接 DD，不用进救援模式。脚本先 kexec 进内存里的最小系统（initramfs，约 16MB，含 curl 与 sshd），再由内存系统写盘——正在运行的系统在 kexec 那一刻就被放弃，不是后台写盘，不会把自己写死。
+在运行中的系统里直接 DD，不用进救援模式。脚本先 kexec 进内存里的最小系统（initramfs，约 20MB，含 curl、sshd 与救援工具），再由内存系统写盘——正在运行的系统在 kexec 那一刻就被放弃，不是后台写盘，不会把自己写死。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/snnae998/debian13-minimal-dd/main/dd-install.sh -o dd-install.sh
 bash dd-install.sh --oneclick /dev/sda
 # 注入自己的 SSH 公钥（推荐）：新系统只许钥匙登录，root 密码锁定
 bash dd-install.sh --oneclick /dev/sda --ssh-key "ssh-ed25519 AAAA..."
+# 国内机器经 gh-proxy 拉取 + 分卷并行 + zram（参数可组合，见下「下载与小内存选项」）
+bash dd-install.sh --oneclick /dev/sda --cn --parallel 3 --zram
 ```
 
 ## SSH 钥匙注入与主机钥匙保留（P0）
 
 两种模式都支持：`--ssh-key "ssh-ed25519 AAAA..."` 或 `--ssh-key-file id.pub` 把公钥注入新系统 root `authorized_keys`（700/600），同时锁 root 密码并写 sshd drop-in 关密码登录；不给时一键模式自动带入当前 `/root/.ssh/authorized_keys`（若有），救援模式不自动带入。主机钥匙默认保留（`--keep-hostkeys`，`--no-keep-hostkeys` 关）：一键模式取当前 `/etc/ssh/ssh_host_*`，救援模式 DD 前只读扫描目标盘旧系统分区，装完指纹不变；没保留到时清除镜像自带共用主机钥匙，新系统首次启动自动生成。`--ssh-port` 设 sshd 端口（默认一键模式沿用当前 sshd 端口）。一键模式内存系统带 sshd（钥匙登录、密码关，端口同上）：写盘中途失败可 SSH 进内存系统看 `/tmp/*.log`，不只靠 VNC。
 
-前置条件：目标机内核支持 kexec 且装有 kexec-tools（没有时脚本会在 kexec 前中止，旧系统不受影响）；不带静态参数时脚本自动检测当前系统的 IP/网关/DNS（手动给的优先）；内存系统 DD 完成后会把这套静态写进新系统（networkd，Type=ether 通用匹配），新系统启动即有 IP、SSH 直接能进，不用再 VNC 改一次；纯 DHCP 时保持原行为；确认时需输入 `YES`（或加 `--yes` 跳过）。kexec 是不可逆点：执行后当前系统消失，写盘在内存系统里完成（分卷逐个下载、SHA 校验、流式解压写盘；大盘同样先把 ESP 挪到盘尾再扩 root，文件系统扩容仍由新系统首启完成）。中途失败时机器停在内存系统并给出 console shell，用面板/VNC 进去看日志，不要直接重启（半写盘重启会进不了系统）；救援模式仍可用（重启进救援再跑下面的救援版）。镜像包与 v2.0 相同（5 个分卷，SHA 不变），initramfs 由脚本下载并校验 SHA256。另外，脚本会在 kexec 前自动把本机硬盘与网卡驱动及 btrfs 模块（含依赖）打包进内存系统，内存系统启动时先加载这些模块再认盘；内存系统下载分卷用 curl（OpenSSL），不用 busybox wget（其 TLS 在部分机器上会 bad MAC 断连）。若本机缺 cpio/xz/zstd，脚本会先尝试 apt 安装，装不上则在 kexec 前中止；要打包的驱动一个都没打包到时也在 kexec 前中止，不盲进内存系统。2026-10-26 实测：DAN-C778L 上不带静态参数一键 DD 成功，新系统启动即有 IP、SSH 直接能进，df 根分区约 20G。kexec 内核优先选与当前运行版本一致的 /boot/vmlinuz-$(uname -r)，以保证打包的模块版本匹配。
+前置条件：目标机内核支持 kexec；缺 kexec-tools/xz/zstd/cpio 时脚本自动 apt 安装（`apt-get update` 只跑一次且失败容忍，用现有索引继续装；`--cn` 时保持系统 apt 源，不擅改源配置），装失败才在 kexec 前明确报错中止，旧系统不受影响；不带静态参数时脚本自动检测当前系统的 IP/网关/DNS（手动给的优先）；内存系统 DD 完成后会把这套静态写进新系统（networkd，Type=ether 通用匹配），新系统启动即有 IP、SSH 直接能进，不用再 VNC 改一次；纯 DHCP 时保持原行为；确认时需输入 `YES`（或加 `--yes` 跳过）。kexec 是不可逆点：执行后当前系统消失，写盘在内存系统里完成（分卷逐个下载、SHA 校验、流式解压写盘；大盘同样先把 ESP 挪到盘尾再扩 root，文件系统扩容仍由新系统首启完成）。中途失败时机器停在内存系统并给出 console shell，用面板/VNC 进去看日志，不要直接重启（半写盘重启会进不了系统）；救援模式仍可用（重启进救援再跑下面的救援版）。镜像包与 v2.0 相同（5 个分卷，SHA 不变），initramfs 由脚本下载并校验 SHA256。另外，脚本会在 kexec 前自动把本机硬盘与网卡驱动及 btrfs 模块（含依赖）打包进内存系统，内存系统启动时先加载这些模块再认盘；内存系统下载分卷用 curl（OpenSSL），不用 busybox wget（其 TLS 在部分机器上会 bad MAC 断连）。缺工具自动装见上；要打包的驱动一个都没打包到时也在 kexec 前中止，不盲进内存系统。2026-10-26 实测：DAN-C778L 上不带静态参数一键 DD 成功，新系统启动即有 IP、SSH 直接能进，df 根分区约 20G。kexec 内核优先选与当前运行版本一致的 /boot/vmlinuz-$(uname -r)，以保证打包的模块版本匹配。
+
+## 网络自动检测与注入（静态 / on-link / IPv6）
+
+不带静态参数时，脚本自动检测当前系统的 IPv4 地址/前缀、网关、DNS，以及全局 IPv6 地址与 v6 网关，内存系统与新系统都按检测结果配置，装完即通、不用 VNC 改网。手动参数优先于检测：`--static-ip <地址/前缀>`、`--static-gw <网关>`、`--static-dns <DNS>`、`--static-ip6 <地址/前缀>`、`--static-gw6 <v6网关>`；`--hostname <名字>` 设新系统主机名。
+
+- **/32 + 子网外网关（on-link）**：商家 routed 配置常见形态（地址 /32、网关不在子网内）。脚本自动识别并写 `[Route] GatewayOnLink=yes`，内存系统路由也带 `onlink`；IPv6 /128 同理自动 onlink。普通静态（网关在子网内）走常规写法。纯 DHCP 时保持 DHCP 行为，不写静态文件。
+- **IPv6 双栈**：检测到全局 v6 时自动注入，新系统 `10-static.network` 含 v6 Address/Gateway 两行，v4/v6 默认路由均为 static。
+
+## 下载与小内存选项
+
+- `--parallel N`：5 个镜像分卷并行下载，默认并发 3，限 1–5；逐卷 SHA256 校验，流式写盘，小内存不爆。实测（250MB 五卷）：串行约 4 秒、并行 3 约 2 秒。
+- `--cn`：国内源，经 gh-proxy.com 拉取分卷与 initramfs，SHA 校验不变；apt 源保持系统配置不动。
+- `--zram`：给新系统装 zram swap 单元（lz4，大小 = 物理内存、上限 2G），小内存机防 OOM。
+
+## 产品救援（--rescue-kexec）
+
+运行系统中 kexec 进内存救援系统（不自动写盘、目标盘未挂载），SSH 钥匙登录（密码关，端口沿用当前 sshd），进去手动跑救援 DD：
+
+```bash
+bash dd-install.sh --rescue-kexec /dev/sda
+# SSH 进救援后（脚本本体已打包在救援环境里）：
+bash dd-install.sh /dev/sda --yes
+```
+
+救援环境带 bash/lsblk/btrfs/sfdisk 等工具与 `dd-install.sh` 本体。无人接管 **900 秒看门狗自动重启**回原系统，避免卡死等人工；SSH 登录接管后可取消看门狗。救援 DD 同样支持钥匙/端口/静态（含 onlink 与 IPv6）参数与主机钥匙只读扫描捕获，汇总文案与实际一致。断网等下载失败发生在写盘前，目标盘完好。
+
+## 工具箱菜单 13
+
+[VPS 一键工具箱](https://github.com/snnae998/vps-toolbox)（v1.0.6）主菜单 **13「重装 Debian 13」**：子菜单先展示当前系统、IP、磁盘列表（容量/型号）与将要发生什么，再选模式——1 kexec 一键（推荐，缺 kexec-tools 自动装）、2 救援模式 DD（已在救援系统时用，传钥匙+检测端口+静态参数）、3 手动贴 SSH 公钥后 kexec；随后显式选盘、汇总复述（模式/盘/钥匙/指纹保留）确认，`dd-install.sh` 内仍需输入 `YES`；任意一步可取消、不留半状态。钥匙默认自动带入当前 `authorized_keys`，主机指纹保留。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/snnae998/vps-toolbox/main/vps-toolbox.sh)
+# 选 13
+```
 
 ## 一键 DD（救援模式）
 
@@ -92,6 +128,15 @@ growpart /dev/vda 2 && btrfs filesystem resize max /
 - **大盘扩容没扩满**：救援环境没有 sgdisk/sfdisk 时脚本无法挪 ESP，root 保持约 926MB，系统仍可启动；装好 gdisk 后按脚本打印的命令手动挪 ESP 再扩容。
 - **文件校验失败（如 hwdb.bin）**：v2 已重建干净的 hwdb.bin；若今后再遇，删文件后重建（`rm /usr/lib/udev/hwdb.bin && systemd-hwdb update`），但删完要重启占着已删文件的服务（如 `systemctl restart systemd-udevd`），再 `sync`、等一会儿复扫，不要立即下结论（坏块释放有延迟）；复扫干净后 balance 才能跑通。
 - **SSH 密钥变更警告**：DD 后主机密钥变了，属正常，先 `ssh-keygen -R <IP>` 清理旧密钥再连。
+
+## 真机验收记录（2026-12-17）
+
+两台真机多轮重装验收，业务备份后重装、装完恢复：
+
+- **FXT（715MB/5G，/32 + 网关 100.100.0.0 onlink）**：工具箱菜单 13 kexec 一键（onlink 注入、救援 SSH、指纹不变）、产品救援 `--rescue-kexec` + 救援 DD（全程约 132 秒）、一键 `--cn` + `--zram`（约 3 分钟）、断网模拟未写盘、选盘保护（分区/坏盘/已挂载/坏参数全拦截）、钥匙矩阵（正确钥匙通、密码拒、错钥匙拒、root 锁定）、卸掉 kexec-tools 后脚本自动装回并完整重装。
+- **RN（1.5G/35G，静态 /26 + 全局 IPv6）**：一键重装 IPv6 双栈注入（v6 出网正常）、指纹不变、扩盘满 35G、业务恢复脚本终验。
+- 测速：250MB 五卷串行约 4 秒、并行 3 约 2 秒、`--cn` 并行约 4 秒。
+- **DHCP 与 UEFI**：虚拟机已验（DHCP 起网、双启动镜像），真机待补——验收机均为静态/BIOS，未做真机宣称。
 
 ## 校验
 
