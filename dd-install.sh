@@ -10,6 +10,11 @@
 #   bash dd-install.sh --oneclick /dev/sda
 #   不知道盘名时直接运行 bash dd-install.sh --oneclick，脚本会列出本机磁盘让你选。
 #   跳过确认：bash dd-install.sh --oneclick /dev/sda --yes
+# 救援模式同样认 --yes / --static-* / --ssh-key / --ssh-port：
+#   bash dd-install.sh /dev/sda --yes --ssh-key "ssh-ed25519 AAAA..." --ssh-port 52222 \
+#     --static-ip 1.2.3.4/32 --static-gw 100.100.0.0 --static-dns "1.1.1.1,8.8.8.8"
+#   给了 --static-ip 就直接写静态（/32 自动带 onlink 路由），不再交互询问；
+#   给了 --yes 就跳过 YES 与主机名/静态交互（无人值守救援可用）。
 #   内存阶段静态网络（DHCP 失败时备用）：--static-ip 1.2.3.4/24 --static-gw 1.2.3.4 --static-dns "8.8.8.8,1.1.1.1"
 # SSH 钥匙注入 + 主机钥匙保留（P0，2026-12-16）：
 #   --ssh-key "ssh-ed25519 AAAA..."   把公钥注入新系统 root authorized_keys，
@@ -37,7 +42,7 @@ IMAGE_SIZE_MIN=1073741824  # 1 GiB
 PART_SHAS="6168f46df6cde202ea87a810c49bd5c1cd402a84523454a5501a6eb9c89c08ed,f97bcd290142d8d1ce9f6f980702a9b6c7f3aff65a995114db687766d27fb6dc,6eedbcb98e6f5c9f445d0a9683a7366fd79b73693352764bebd71bbe06c61c62,5cf9fb355917b53b4df26863f58a64800c871e5f08aa0dba9364e2fce0295cbe,b30938bb6cea24038a6c89743644b598a7c38c49ac9206bcbd0dd7b8c8ff59ee"
 # 一键模式内存系统（initramfs）地址与 SHA
 INITRAMFS_URL_DEFAULT="https://raw.githubusercontent.com/snnae998/debian13-minimal-dd/main/initramfs-dd-v2.cpio.gz"
-INITRAMFS_SHA256="7ccce831fbe871a103abf76b9366dbfa2ccc535da3b03172694ba35162b8a3c1"
+INITRAMFS_SHA256="f3fe31b487b8a36ee750a7c3b799848ab06435410c7a191fd805f9918d642cd2"
 
 # v2 固定布局（1 GiB 镜像内，单位：512 字节扇区）
 ESP_START=1900544
@@ -543,6 +548,7 @@ STATIC_IP=""
 STATIC_GW=""
 STATIC_DNS=""
 INITRAMFS_URL_OVERRIDE=""
+NEW_HOSTNAME=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --oneclick) ONECLICK=1; shift ;;
@@ -568,6 +574,8 @@ while [ $# -gt 0 ]; do
         --keep-hostkeys) KEEP_HOSTKEYS=1; shift ;;
         --no-keep-hostkeys) KEEP_HOSTKEYS=0; shift ;;
         --ssh-port) SSH_PORT="$2"; shift 2 ;;
+        --hostname) NEW_HOSTNAME="$2"; shift 2 ;;
+        --hostname=*) NEW_HOSTNAME="${1#--hostname=}"; shift ;;
         --ssh-port=*) SSH_PORT="${1#--ssh-port=}"; shift ;;
         --) shift; break ;;
         -*) echo "未知参数：$1" >&2; exit 1 ;;
@@ -715,26 +723,56 @@ echo "目标盘：$DISK"
 lsblk "$DISK"
 echo
 echo "警告：写入后目标盘全部数据将被清空！"
-read -rp "确认请完整输入 YES： " CONF
-if [ "$CONF" != "YES" ]; then
-    echo "已取消"
-    exit 1
+if [ "$YES" -eq 1 ]; then
+    echo "已带 --yes，跳过 YES 确认。"
+else
+    read -rp "确认请完整输入 YES： " CONF
+    if [ "$CONF" != "YES" ]; then
+        echo "已取消"
+        exit 1
+    fi
 fi
 
 echo "========== 第二步：DD =========="
 cd /tmp
-echo "正在下载镜像分卷（共 5 个）..."
-for i in 00 01 02 03 04; do
-    curl -L --retry 3 -o "dd.img.gz.part$i" "$PARTS_URL/debian13-minimal-dd.img.gz.part$i"
-done
-cat dd.img.gz.part* > dd.img.gz
-rm -f dd.img.gz.part*
-echo "正在校验 SHA256..."
-echo "$IMAGE_SHA256  dd.img.gz" | sha256sum -c -
-echo "正在写入 $DISK ..."
-gzip -dc dd.img.gz | dd of="$DISK" bs=4M status=progress conv=fsync
+# 流式写盘：逐卷下载 -> 逐卷 SHA 校验 -> 喂给 gzip -> 删卷。
+# 救援环境 /tmp 多半是内存盘，旧做法 5 卷 + 合并文件要占两倍镜像体积，
+# 小内存机器（715MB）会爆；流式同时只占一卷。
+echo "正在下载镜像分卷并流式写入 $DISK（共 5 卷，逐卷校验）..."
+rm -f /tmp/dd-part-failed
+(
+    _old_ifs="$IFS"; IFS=','; set -- $PART_SHAS; IFS="$_old_ifs"
+    for i in 00 01 02 03 04; do
+        _sha="$1"; shift
+        _ok=0
+        for _try in 1 2 3; do
+            echo "下载 part$i（第 $_try/3 次）..." >&2
+            if curl -fsSL --retry 3 -o "/tmp/dd.img.gz.part$i" "$PARTS_URL/debian13-minimal-dd.img.gz.part$i" \
+               && echo "$_sha  /tmp/dd.img.gz.part$i" | sha256sum -c - >/dev/null 2>&1; then
+                _ok=1; break
+            fi
+            echo "part$i 下载或校验失败，重试..." >&2
+            rm -f "/tmp/dd.img.gz.part$i"
+            sleep 2
+        done
+        if [ "$_ok" -ne 1 ]; then
+            echo "$i" > /tmp/dd-part-failed
+            exit 1
+        fi
+        cat "/tmp/dd.img.gz.part$i" || exit 1
+        rm -f "/tmp/dd.img.gz.part$i"
+    done
+) | gzip -dc | dd of="$DISK" bs=4M status=progress conv=fsync && _dd_rc=(0 0 0) || _dd_rc=("${PIPESTATUS[@]}")
 sync
-rm -f dd.img.gz
+if [ -f /tmp/dd-part-failed ]; then
+    echo "错误：part$(cat /tmp/dd-part-failed) 下载/校验 3 次失败，写盘中止（目标盘已部分写入，需重跑或救援恢复）。" >&2
+    exit 1
+fi
+if [ "${_dd_rc[1]}" -ne 0 ] || [ "${_dd_rc[2]}" -ne 0 ]; then
+    echo "错误：gzip/dd 失败（gzip=${_dd_rc[1]} dd=${_dd_rc[2]}），目标盘已部分写入，需重跑或救援恢复。" >&2
+    exit 1
+fi
+echo "DD 写入完成（5 卷 SHA 全部校验通过）。"
 
 echo "========== 第三步：收尾（DD 后、重启前） =========="
 PART="$DISK"
@@ -819,52 +857,95 @@ if [ "$HAVE_BTRFS" -eq 1 ]; then
                 echo "btrfs 扩容失败，首次启动后手动执行：btrfs filesystem resize max /"
             fi
         fi
-        # 主机名（可选，留空保持默认）
-        read -rp "主机名（留空保持默认，直接回车跳过）: " NEW_HOST || true
-        if [ -n "${NEW_HOST:-}" ]; then
-            echo "$NEW_HOST" > /tmp/ddfix/etc/hostname
-            echo "主机名已设为 $NEW_HOST。"
+        # 主机名：--hostname 给了就写；交互模式才问（--yes 不问）
+        if [ -n "${NEW_HOSTNAME:-}" ]; then
+            echo "$NEW_HOSTNAME" > /tmp/ddfix/etc/hostname
+            echo "主机名已设为 $NEW_HOSTNAME。"
+        elif [ "$YES" -ne 1 ]; then
+            read -rp "主机名（留空保持默认，直接回车跳过）: " NEW_HOST || true
+            if [ -n "${NEW_HOST:-}" ]; then
+                echo "$NEW_HOST" > /tmp/ddfix/etc/hostname
+                echo "主机名已设为 $NEW_HOST。"
+            fi
         fi
-        # 静态网络（可选；networkd 按类型匹配，不写网卡名）
-        echo "默认走 DHCP（networkd 自动匹配网卡）；如需静态配置请选 y（直接回车保持 DHCP）。"
-        read -rp "是否写入静态网络配置？(y/N): " SET_STATIC || true
-        if [ "${SET_STATIC:-}" = "y" ] || [ "${SET_STATIC:-}" = "Y" ]; then
-            read -rp "IP 地址（如 1.2.3.450）: " STATIC_IP || true
-            if [ -n "${STATIC_IP:-}" ]; then
-                STATIC_GW_DEFAULT="$(echo "$STATIC_IP" | awk -F. '{print $1"."$2"."$3".1"}')"
-                read -rp "前缀长度（默认 24）: " STATIC_PREFIX || true
-                read -rp "网关（默认 $STATIC_GW_DEFAULT）: " STATIC_GW || true
-                read -rp "DNS（默认 8.8.8.8 1.1.1.1）: " STATIC_DNS || true
-                STATIC_PREFIX="${STATIC_PREFIX:-24}"
-                STATIC_GW="${STATIC_GW:-$STATIC_GW_DEFAULT}"
-                STATIC_DNS="${STATIC_DNS:-8.8.8.8 1.1.1.1}"
-                mkdir -p /tmp/ddfix/etc/systemd/network
-                {
-                    echo "[Match]"
-                    echo "Type=ether"
-                    echo ""
-                    echo "[Network]"
-                    echo "Address=$STATIC_IP/$STATIC_PREFIX"
-                    case "$STATIC_PREFIX" in
-                        32) ;;
-                        *) echo "Gateway=$STATIC_GW" ;;
+        # 静态网络：给了 --static-ip 直接写（/32 自动 onlink），不再交互；
+        # 没给且非 --yes 才交互询问；--yes 且没给静态 = 保持 DHCP。
+        if [ -n "$STATIC_IP" ]; then
+            case "$STATIC_IP" in
+                */*) _addr="$STATIC_IP" ;;
+                *) _addr="$STATIC_IP/24" ;;
+            esac
+            _dns_list="$(echo "${STATIC_DNS:-8.8.8.8,1.1.1.1}" | tr ',' ' ')"
+            mkdir -p /tmp/ddfix/etc/systemd/network
+            {
+                echo "[Match]"
+                echo "Type=ether"
+                echo ""
+                echo "[Network]"
+                echo "Address=$_addr"
+                case "$_addr" in
+                    */32) ;;
+                    *) [ -n "$STATIC_GW" ] && echo "Gateway=$STATIC_GW" ;;
+                esac
+                for _d in $_dns_list; do echo "DNS=$_d"; done
+            } > /tmp/ddfix/etc/systemd/network/10-static.network
+            case "$_addr" in
+                */32)
+                    if [ -n "$STATIC_GW" ]; then
+                        { echo ""; echo "[Route]"; echo "Destination=0.0.0.0/0"; echo "Gateway=$STATIC_GW"; echo "GatewayOnLink=yes"; } >> /tmp/ddfix/etc/systemd/network/10-static.network
+                    fi ;;
+            esac
+            rm -f /tmp/ddfix/etc/systemd/network/10-dhcp.network
+            {
+                echo "# Static DNS (set by dd-install.sh)."
+                for _d in $_dns_list; do echo "nameserver $_d"; done
+            } > /tmp/ddfix/etc/resolv.conf
+            echo "静态网络已写入（--static-*）：$_addr 网关 ${STATIC_GW:-无} DNS $_dns_list"
+            cat /tmp/ddfix/etc/systemd/network/10-static.network
+        elif [ "$YES" -eq 1 ]; then
+            echo "未给 --static-ip 且带 --yes：保持 DHCP，不交互询问静态。"
+        else
+            echo "默认走 DHCP（networkd 自动匹配网卡）；如需静态配置请选 y（直接回车保持 DHCP）。"
+            read -rp "是否写入静态网络配置？(y/N): " SET_STATIC || true
+            if [ "${SET_STATIC:-}" = "y" ] || [ "${SET_STATIC:-}" = "Y" ]; then
+                read -rp "IP 地址（如 1.2.3.4）: " _sip || true
+                if [ -n "${_sip:-}" ]; then
+                    _gw_def="$(echo "$_sip" | awk -F. '{print $1"."$2"."$3".1"}')"
+                    read -rp "前缀长度（默认 24）: " _prefix || true
+                    read -rp "网关（默认 $_gw_def）: " _gw || true
+                    read -rp "DNS（默认 8.8.8.8 1.1.1.1）: " _dns || true
+                    STATIC_IP="${_sip}/${_prefix:-24}"
+                    STATIC_GW="${_gw:-$_gw_def}"
+                    STATIC_DNS="${_dns:-8.8.8.8 1.1.1.1}"
+                    _dns_list="$(echo "$STATIC_DNS" | tr ',' ' ')"
+                    mkdir -p /tmp/ddfix/etc/systemd/network
+                    {
+                        echo "[Match]"
+                        echo "Type=ether"
+                        echo ""
+                        echo "[Network]"
+                        echo "Address=$STATIC_IP"
+                        case "$STATIC_IP" in
+                            */32) ;;
+                            *) echo "Gateway=$STATIC_GW" ;;
+                        esac
+                        for _d in $_dns_list; do echo "DNS=$_d"; done
+                    } > /tmp/ddfix/etc/systemd/network/10-static.network
+                    case "$STATIC_IP" in
+                        */32)
+                            { echo ""; echo "[Route]"; echo "Destination=0.0.0.0/0"; echo "Gateway=$STATIC_GW"; echo "GatewayOnLink=yes"; } >> /tmp/ddfix/etc/systemd/network/10-static.network ;;
                     esac
-                    echo "DNS=$STATIC_DNS"
-                } > /tmp/ddfix/etc/systemd/network/10-static.network
-                if [ "$STATIC_PREFIX" = "32" ] && [ -n "$STATIC_GW" ]; then
-                    { echo ""; echo "[Route]"; echo "Destination=0.0.0.0/0"; echo "Gateway=$STATIC_GW"; echo "GatewayOnLink=yes"; } >> /tmp/ddfix/etc/systemd/network/10-static.network
+                    rm -f /tmp/ddfix/etc/systemd/network/10-dhcp.network
+                    {
+                        echo "# Static DNS (set by dd-install.sh)."
+                        for _d in $_dns_list; do echo "nameserver $_d"; done
+                    } > /tmp/ddfix/etc/resolv.conf
+                    echo "静态网络已写入，内容如下："
+                    cat /tmp/ddfix/etc/systemd/network/10-static.network
+                    cat /tmp/ddfix/etc/resolv.conf
+                else
+                    echo "未输入 IP，跳过静态配置，保持 DHCP。"
                 fi
-                rm -f /tmp/ddfix/etc/systemd/network/10-dhcp.network
-                # 镜像里没有 resolved，networkd 的 DNS= 不会写 resolv.conf；静态时必须同时写 resolv.conf。
-                {
-                    echo "# Static DNS (set by dd-install.sh)."
-                    echo "$STATIC_DNS" | tr ' ' '\n' | sed 's/^/nameserver /'
-                } > /tmp/ddfix/etc/resolv.conf
-                echo "静态网络已写入，内容如下："
-                cat /tmp/ddfix/etc/systemd/network/10-static.network
-                cat /tmp/ddfix/etc/resolv.conf
-            else
-                echo "未输入 IP，跳过静态配置，保持 DHCP。"
             fi
         fi
         # SSH 钥匙注入 + 主机钥匙保留（P0）
