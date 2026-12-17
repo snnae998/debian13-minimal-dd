@@ -657,6 +657,10 @@ fi
 if [ -z "$DISK" ] || [ ! -b "$DISK" ]; then
     if [ -n "$DISK" ]; then
         echo "没有找到磁盘：$DISK" >&2
+        if [ "$YES" -eq 1 ]; then
+            echo "--yes 模式不交互选盘，中止。" >&2
+            exit 1
+        fi
     fi
     echo "先看本机磁盘，选一块整盘："
     show_disks
