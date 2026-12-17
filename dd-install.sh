@@ -42,7 +42,7 @@ IMAGE_SIZE_MIN=1073741824  # 1 GiB
 PART_SHAS="6168f46df6cde202ea87a810c49bd5c1cd402a84523454a5501a6eb9c89c08ed,f97bcd290142d8d1ce9f6f980702a9b6c7f3aff65a995114db687766d27fb6dc,6eedbcb98e6f5c9f445d0a9683a7366fd79b73693352764bebd71bbe06c61c62,5cf9fb355917b53b4df26863f58a64800c871e5f08aa0dba9364e2fce0295cbe,b30938bb6cea24038a6c89743644b598a7c38c49ac9206bcbd0dd7b8c8ff59ee"
 # 一键模式内存系统（initramfs）地址与 SHA
 INITRAMFS_URL_DEFAULT="https://raw.githubusercontent.com/snnae998/debian13-minimal-dd/main/initramfs-dd-v2.cpio.gz"
-INITRAMFS_SHA256="f3fe31b487b8a36ee750a7c3b799848ab06435410c7a191fd805f9918d642cd2"
+INITRAMFS_SHA256="3965ecdead2438b237c77a032b46b3ae43c3729fc58545d9b1c7d8ea66f4bd54"
 
 # v2 固定布局（1 GiB 镜像内，单位：512 字节扇区）
 ESP_START=1900544
@@ -326,10 +326,12 @@ run_oneclick() {
             exit 1
         fi
     fi
+    if [ "${RESCUE_KEXEC:-0}" -ne 1 ]; then
     echo "正在预检镜像地址..."
     if ! curl -L -I --retry 2 -o /dev/null -w "%{http_code}" "$PARTS_URL/debian13-minimal-dd.img.gz.part00" 2>/dev/null | grep -c '^2' >/dev/null; then
         echo "中止：镜像地址预检未通过（可能网络问题），旧系统未动。" >&2
         exit 1
+    fi
     fi
     # 把本机硬盘与网卡驱动打包进内存系统（修复 kexec 后内存系统认不出盘、
     # 认不出网卡的问题：内存系统自带无内核模块，而目标的 SATA/virtio/NVMe
@@ -501,7 +503,11 @@ run_oneclick() {
     echo "目标盘：$DISK"
     lsblk "$DISK" || true
     echo
-    echo "警告：一键 DD 将清空 $DISK 全部数据，且 kexec 触发后当前系统即消失！"
+    if [ "${RESCUE_KEXEC:-0}" -eq 1 ]; then
+        echo "警告：kexec 进内存救援系统（不自动写盘，目标盘未挂载）；SSH 进去手动跑救援 DD。无人接管 900 秒自动重启回原系统。"
+    else
+        echo "警告：一键 DD 将清空 $DISK 全部数据，且 kexec 触发后当前系统即消失！"
+    fi
     echo "静态网络：IP=$STATIC_IP 网关=$STATIC_GW DNS=$STATIC_DNS（手动优先，未给则自动检测）；DD 完成后该静态会写进新系统，新系统启动即有 IP（DHCP 不通也不用再 VNC 一次）。"
     if [ -n "$SSH_KEY_CONTENT" ]; then
         echo "SSH：公钥注入新系统并锁 root 密码登录；内存阶段 sshd 在端口 $SSH_PORT（钥匙登录），失败可 SSH 进去看日志。"
@@ -515,7 +521,11 @@ run_oneclick() {
             exit 1
         fi
     fi
-    CMDLINE="console=tty0 dd.target=$DISK dd.parts_url=$PARTS_URL dd.nparts=5 dd.part_shas=$PART_SHAS dd.esp_start=$ESP_START dd.esp_sectors=$ESP_SECTORS dd.img_sectors=$IMG_SECTORS"
+    if [ "${RESCUE_KEXEC:-0}" -eq 1 ]; then
+        CMDLINE="console=tty0 dd.rescue=1 dd.target=$DISK"
+    else
+        CMDLINE="console=tty0 dd.target=$DISK dd.parts_url=$PARTS_URL dd.nparts=5 dd.part_shas=$PART_SHAS dd.esp_start=$ESP_START dd.esp_sectors=$ESP_SECTORS dd.img_sectors=$IMG_SECTORS"
+    fi
     if [ -n "$STATIC_IP" ]; then
         CMDLINE="$CMDLINE dd.static_ip=$STATIC_IP"
     fi
@@ -541,6 +551,7 @@ run_oneclick() {
 }
 
 ONECLICK=0
+RESCUE_KEXEC=0
 YES=0
 FORCE=0
 DISK=""
@@ -552,6 +563,7 @@ NEW_HOSTNAME=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --oneclick) ONECLICK=1; shift ;;
+        --rescue-kexec) ONECLICK=1; RESCUE_KEXEC=1; shift ;;
         --yes) YES=1; shift ;;
         --force) FORCE=1; shift ;;
         --static-ip) STATIC_IP="$2"; shift 2 ;;
@@ -845,6 +857,15 @@ if [ "$HAVE_BTRFS" -eq 1 ]; then
             echo "root 分区已扩到整盘（ESP 已在盘尾）。"
         else
             echo "growpart 失败，扩容需手动做：growpart $DISK $ROOT_PART && btrfs filesystem resize max /"
+            NEED_EXPAND=0
+        fi
+    elif [ "$NEED_EXPAND" -eq 1 ] && [ "$ESP_MOVED" -eq 1 ] && [ "$HAVE_SGDISK" -eq 1 ]; then
+        # 无 growpart（内存救援系统）时用 sgdisk 直接扩 root 分区到 ESP 前
+        if sgdisk -d "$ROOT_PART" -n "$ROOT_PART:4096:$((NEW_ESP_START - 1))" -t "$ROOT_PART:8300" -c "$ROOT_PART:Linux" "$DISK" >/dev/null 2>&1; then
+            partprobe "$DISK" 2>/dev/null || partx -u "$DISK" 2>/dev/null || blockdev --rereadpt "$DISK" 2>/dev/null || true
+            echo "root 分区已扩到整盘（sgdisk，无 growpart 环境）。"
+        else
+            echo "sgdisk 扩 root 失败，扩容需手动做。"
             NEED_EXPAND=0
         fi
     fi
