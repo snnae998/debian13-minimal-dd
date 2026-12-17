@@ -30,7 +30,7 @@
 #   --ssh-port 52222                  内存救援 sshd 与新系统 sshd 端口
 #                                     （默认：一键模式沿用当前 sshd 端口，否则 22）。
 #   一键模式内存系统带 sshd（钥匙登录、密码关）：写盘失败可 SSH 进去看日志。
-# 一键模式前提：内核支持 kexec 且已装 kexec-tools；未给 --static-* 时自动从当前系统检测 IP/网关/DNS，DD 后该静态会写进新系统（DHCP 不通的商家也能直接 SSH，无需再 VNC 一次）。
+# 一键模式前提：内核支持 kexec；缺 kexec-tools/xz/zstd/cpio 时脚本自动 apt 安装（装失败 kexec 前中止，不毁盘）；未给 --static-* 时自动从当前系统检测 IP/网关/DNS，DD 后该静态会写进新系统（DHCP 不通的商家也能直接 SSH，无需再 VNC 一次）。
 # kexec 触发后旧系统即消失，失败时需面板/VNC/救援恢复；先在测试机上试。
 # 注意：会清空目标盘全部数据；--force 在 v2 已无作用（UEFI 已支持），保留仅为兼容旧命令。
 set -euo pipefail
@@ -269,6 +269,30 @@ detect_static() {
     return 1
 }
 
+# 缺工具自动装（kexec 前，旧系统未动）：apt-get update 失败容忍（用现有索引装），
+# 装失败返回 1 由调用方明确报错中止。--cn 时保持系统 apt 源（不擅改用户源配置）。
+APT_UPDATED=0
+ensure_tool() { # ensure_tool <命令> <包名> <用途>
+    command -v "$1" >/dev/null 2>&1 && return 0
+    echo "未找到 $1，正在自动安装 $2（$3）..."
+    if ! command -v apt-get >/dev/null 2>&1; then
+        echo "本机没有 apt-get，无法自动安装 $2。" >&2
+        return 1
+    fi
+    if [ "$APT_UPDATED" -eq 0 ]; then
+        APT_UPDATED=1
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || \
+            echo "提示：apt-get update 失败，尝试用现有索引直接安装。"
+    fi
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "$2" || true
+    if command -v "$1" >/dev/null 2>&1; then
+        echo "$2 安装成功。"
+        return 0
+    fi
+    echo "自动安装 $2 失败。" >&2
+    return 1
+}
+
 # 一键模式：预检 -> 下载内存系统 -> 确认 -> kexec 进内存写盘。
 # 任何一步失败都在 kexec 之前中止，旧系统纹丝不动；kexec 触发后旧系统即消失。
 run_oneclick() {
@@ -294,8 +318,8 @@ run_oneclick() {
         exit 1
     fi
     echo "本机内核：$KERNEL"
-    if ! command -v kexec >/dev/null 2>&1; then
-        echo "中止：未找到 kexec（请先安装 kexec-tools，如 apt install kexec-tools），无法一键。" >&2
+    if ! ensure_tool kexec kexec-tools "kexec 一键重装需要"; then
+        echo "中止：kexec 不可用且自动安装 kexec-tools 失败，无法一键，旧系统未动。请检查网络/apt 源后重试，或改走救援模式。" >&2
         exit 1
     fi
     if [ -z "$DISK" ] || [ ! -b "$DISK" ]; then
@@ -443,36 +467,22 @@ run_oneclick() {
         rm -f "$MOD_LIST_TMP" "$KO_LIST_TMP" || true
         if [ -s "$KO_LIST_TMP.uniq" ] || [ "$SSH_MATERIAL" -eq 1 ]; then
             # DD 前在好系统里先给全：缺解压工具就先装，装不上就 kexec 前中止，不进内存系统才发现。
-            if grep -q '\.ko\.xz$' "$KO_LIST_TMP.uniq" 2>/dev/null && ! command -v xz >/dev/null 2>&1; then
-                echo "正在安装 xz-utils（解压 .ko.xz 驱动需要）..."
-                if command -v apt-get >/dev/null 2>&1; then
-                    apt-get install -y xz-utils >/dev/null 2>&1 || true
-                fi
-                if ! command -v xz >/dev/null 2>&1; then
-                    echo "中止：需要 xz 来解压 .ko.xz 驱动，但安装失败；请先 apt install xz-utils 后重试，旧系统未动。" >&2
+            if grep -q '\.ko\.xz$' "$KO_LIST_TMP.uniq" 2>/dev/null; then
+                if ! ensure_tool xz xz-utils "解压 .ko.xz 驱动需要"; then
+                    echo "中止：需要 xz 来解压 .ko.xz 驱动，但自动安装失败，旧系统未动。" >&2
                     rm -f "$KO_LIST_TMP.uniq" || true
                     exit 1
                 fi
             fi
-            if grep -q '\.ko\.zst$' "$KO_LIST_TMP.uniq" 2>/dev/null && ! command -v zstd >/dev/null 2>&1; then
-                echo "正在安装 zstd（解压 .ko.zst 驱动需要）..."
-                if command -v apt-get >/dev/null 2>&1; then
-                    apt-get install -y zstd >/dev/null 2>&1 || true
-                fi
-                if ! command -v zstd >/dev/null 2>&1; then
-                    echo "中止：需要 zstd 来解压 .ko.zst 驱动，但安装失败；请先 apt install zstd 后重试，旧系统未动。" >&2
+            if grep -q '\.ko\.zst$' "$KO_LIST_TMP.uniq" 2>/dev/null; then
+                if ! ensure_tool zstd zstd "解压 .ko.zst 驱动需要"; then
+                    echo "中止：需要 zstd 来解压 .ko.zst 驱动，但自动安装失败，旧系统未动。" >&2
                     rm -f "$KO_LIST_TMP.uniq" || true
                     exit 1
                 fi
             fi
-            if ! command -v cpio >/dev/null 2>&1; then
-                echo "正在安装 cpio（打包驱动需要）..."
-                if command -v apt-get >/dev/null 2>&1; then
-                    apt-get install -y cpio >/dev/null 2>&1 || true
-                fi
-            fi
-            if ! command -v cpio >/dev/null 2>&1; then
-                echo "中止：需要 cpio 来打包驱动，但安装失败；请先 apt install cpio 后重试，旧系统未动。" >&2
+            if ! ensure_tool cpio cpio "打包驱动需要"; then
+                echo "中止：需要 cpio 来打包驱动，但自动安装失败，旧系统未动。" >&2
                 rm -f "$KO_LIST_TMP.uniq" || true
                 exit 1
             fi
